@@ -515,14 +515,16 @@ static std::string defaultAutorunGamesRoot(const std::string& rootPath) {
     return defaultAutorunWineRoot(rootPath) + "/drive_c/Games";
 }
 
-DownloadManager::DownloadManager(std::string rootPath, bool startWorker)
+DownloadManager::DownloadManager(std::string rootPath, bool startWorker,
+                                 bool externalControl)
     : rootPath_(std::move(rootPath)),
       torrentRoot_(rootPath_ + "/torrents"),
       downloadRoot_(rootPath_ + "/downloads"),
       autorunWineRoot_(defaultAutorunWineRoot(rootPath_)),
       autorunGamesRoot_(defaultAutorunGamesRoot(rootPath_)),
       statePath_(rootPath_ + "/queue.bencode"),
-      pendingDebrid_(rootPath_) {
+      pendingDebrid_(rootPath_),
+      externalControl_(externalControl) {
     makeDirectories(rootPath_);
     makeDirectories(torrentRoot_);
     makeDirectories(downloadRoot_);
@@ -2007,6 +2009,75 @@ bool DownloadManager::hasActiveTransfer() const {
     return false;
 }
 
+void DownloadManager::setExternalControl(bool enabled) {
+    if (externalControl_.exchange(enabled, std::memory_order_relaxed) == enabled)
+        return;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (enabled) {
+        // The daemon owns the queue now. Drop the app's own claimable tasks
+        // back to Queued; applyExternalState() paints the daemon's progress.
+        for (auto& task : tasks_) {
+            if (task.status == DownloadStatus::Queued ||
+                task.status == DownloadStatus::Fetching ||
+                task.status == DownloadStatus::Downloading ||
+                task.status == DownloadStatus::Verifying ||
+                task.status == DownloadStatus::Installing ||
+                task.status == DownloadStatus::Committing) {
+                task.status = DownloadStatus::Paused;
+                task.speedBytesPerSecond = 0;
+            }
+        }
+    }
+    condition_.notify_all();
+}
+
+void DownloadManager::applyExternalState(
+    const std::string& activeTaskId, const std::string& state,
+    uint64_t downloaded, uint64_t total, uint64_t speed,
+    const std::string& file, const std::string& error,
+    const std::set<std::string>& done) {
+    auto mapStatus = [](const std::string& value) {
+        if (value == "installed")
+            return DownloadStatus::Installed;
+        if (value == "error")
+            return DownloadStatus::Error;
+        if (value == "installing" || value == "committing")
+            return DownloadStatus::Installing;
+        if (value == "queued")
+            return DownloadStatus::Queued;
+        if (value == "downloaded")
+            return DownloadStatus::Completed;
+        return DownloadStatus::Downloading;
+    };
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (auto& task : tasks_) {
+        if (done.count(task.id)) {
+            task.status = DownloadStatus::Installed;
+            task.completedBytes = task.totalBytes;
+            task.speedBytesPerSecond = 0;
+            task.error.clear();
+            continue;
+        }
+        if (!activeTaskId.empty() && task.id == activeTaskId) {
+            task.status = mapStatus(state);
+            task.completedBytes = downloaded;
+            task.totalBytes = total;
+            task.speedBytesPerSecond = speed;
+            task.error = error;
+            task.currentPackage = file;
+            continue;
+        }
+        if (task.status != DownloadStatus::Installed) {
+            task.status = DownloadStatus::Queued;
+            task.completedBytes = 0;
+            task.speedBytesPerSecond = 0;
+            task.error.clear();
+            task.currentPackage.clear();
+        }
+    }
+    condition_.notify_all();
+}
+
 std::vector<DownloadPowerTask> DownloadManager::powerSnapshot() const {
     std::unique_lock<std::mutex> lock(mutex_);
     std::vector<DownloadPowerTask> result;
@@ -2690,7 +2761,7 @@ QueueSummary summarizeQueue(const std::vector<DownloadTask>& tasks,
 }
 
 DownloadTask* DownloadManager::claimableLocked() {
-    if (systemCleanupActive_)
+    if (systemCleanupActive_ || externalControl_.load(std::memory_order_relaxed))
         return nullptr;
     for (DownloadTask& task : tasks_) {
         if (!taskClaimableUnderInstallToken(

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <iterator>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 
@@ -14,6 +16,7 @@
 #include "job.hpp"
 #include "notify.hpp"
 #include "paths.hpp"
+#include "pipe_queue.hpp"
 #include "rd.hpp"
 #include "status.hpp"
 
@@ -190,6 +193,7 @@ bool downloadAndInstallOne(const pipensx::bg::Job& job,
 bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
     using namespace pipensx::bg;
     std::string error;
+    status.taskId = job.taskId;
     status.file = job.name;
     status.state = "resolving";
     status.error.clear();
@@ -289,11 +293,83 @@ bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
     return true;
 }
 
+std::set<std::string> readDoneSet() {
+    std::set<std::string> done;
+    std::ifstream input(pipensx::bg::BgDonePath);
+    std::string line;
+    while (std::getline(input, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+            line.pop_back();
+        if (!line.empty())
+            done.insert(line);
+    }
+    return done;
+}
+
+void appendDone(const std::string& taskId) {
+    std::ofstream out(pipensx::bg::BgDonePath, std::ios::app);
+    if (out)
+        out << taskId << "\n";
+}
+
+bool processQueue() {
+    using namespace pipensx::bg;
+    std::set<std::string> done = readDoneSet();
+    std::set<std::string> attempted;
+    for (;;) {
+        std::vector<PipeTask> tasks;
+        std::string error;
+        if (!readPipeQueue(PipeQueuePath, tasks, error)) {
+            log_msg("[bg] queue: %s\n", error.c_str());
+            log_flush();
+            if (error.find("no pending") != std::string::npos)
+                return true;
+            return false;
+        }
+        const PipeTask* next = nullptr;
+        for (const auto& task : tasks) {
+            if (done.count(task.id) || attempted.count(task.id))
+                continue;
+            next = &task;
+            break;
+        }
+        if (!next)
+            break;
+
+        Job job;
+        job.rdId = next->debridId;
+        job.name = next->name.empty() ? "rd-package" : next->name;
+        job.taskId = next->id;
+        job.storage = "sd";
+        job.keep = false;
+
+        Status status;
+        status.taskId = job.taskId;
+        status.file = job.name;
+        status.state = "queued";
+        writeStatus(status);
+        log_msg("[bg] queue task=%s rd=%s name=%s\n", job.taskId.c_str(),
+                job.rdId.c_str(), job.name.c_str());
+        log_flush();
+
+        if (processRdTransfer(job, status)) {
+            done.insert(job.taskId);
+            appendDone(job.taskId);
+        } else {
+            attempted.insert(job.taskId);
+        }
+    }
+    return true;
+}
+
 bool processJob(const pipensx::bg::Job& jobOriginal) {
     using namespace pipensx::bg;
     Job job = jobOriginal;
     Status status;
     std::string error;
+
+    if (job.queue)
+        return processQueue();
 
     if (!job.rdId.empty())
         return processRdTransfer(job, status);
@@ -495,6 +571,7 @@ int main(int, char**) {
     pipensx::bg::writeStatus(idle);
 
     for (;;) {
+        pipensx::bg::writeHeartbeat();
         if (fileExists(pipensx::bg::HandoffPath))
             handleJobSafely(pipensx::bg::HandoffPath);
         else if (fileExists(pipensx::bg::JobPath))

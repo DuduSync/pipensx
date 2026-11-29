@@ -9,6 +9,7 @@ namespace pipensx::bg {
 // client never reads a half-written status.
 struct Status {
     std::string state = "idle"; // idle, downloading, installing, installed, error
+    std::string taskId;
     std::string file;
     std::string error;
     uint64_t downloaded = 0;
@@ -20,5 +21,9 @@ struct Status {
 };
 
 void writeStatus(const Status& status);
+
+// Tiny liveness file the app reads to know the daemon is running and owns
+// the queue. Called by writeStatus and by the idle loop.
+void writeHeartbeat();
 
 } // namespace pipensx::bg

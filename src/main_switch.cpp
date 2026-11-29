@@ -46,6 +46,7 @@ extern "C" {
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -106,6 +107,69 @@ using pipensx::WebServer;
 using namespace pipensx::ui;
 
 namespace {
+// Shared state published by the pipensx-bg sysmodule. When fresh, the
+// daemon owns the queue and this app must not start the same downloads.
+struct BgExternalState {
+    bool active = false;
+    std::string taskId;
+    std::string state;
+    std::string file;
+    std::string error;
+    uint64_t downloaded = 0;
+    uint64_t total = 0;
+    uint64_t speed = 0;
+    std::set<std::string> done;
+};
+
+bool readBgExternal(BgExternalState& out) {
+    out = {};
+    std::ifstream heartbeat("sdmc:/switch/pipensx-bg/bg-heartbeat.txt");
+    if (!heartbeat)
+        return false;
+    uint64_t updated = 0;
+    std::string line;
+    while (std::getline(heartbeat, line)) {
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos)
+            continue;
+        if (line.compare(0, equals, "updated") == 0)
+            updated = std::strtoull(line.c_str() + equals + 1, nullptr, 10);
+    }
+    const uint64_t now = now_ms();
+    if (updated == 0 || now < updated || now - updated > 30000)
+        return false;
+    out.active = true;
+
+    std::ifstream status("sdmc:/switch/pipensx-bg/status.txt");
+    while (std::getline(status, line)) {
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos)
+            continue;
+        const std::string key = line.substr(0, equals);
+        const std::string value = line.substr(equals + 1);
+        if (key == "task")
+            out.taskId = value;
+        else if (key == "state")
+            out.state = value;
+        else if (key == "file")
+            out.file = value;
+        else if (key == "error")
+            out.error = value;
+        else if (key == "downloaded")
+            out.downloaded = std::strtoull(value.c_str(), nullptr, 10);
+        else if (key == "total")
+            out.total = std::strtoull(value.c_str(), nullptr, 10);
+        else if (key == "speed_bps")
+            out.speed = std::strtoull(value.c_str(), nullptr, 10);
+    }
+    std::ifstream done("sdmc:/switch/pipensx-bg/bg-done.txt");
+    while (std::getline(done, line)) {
+        if (!line.empty())
+            out.done.insert(line);
+    }
+    return true;
+}
+
 
 constexpr auto kCompanionSettingsTimeout = std::chrono::seconds(5);
 
@@ -853,7 +917,16 @@ int main(int argc, char** argv) {
         startupStage("DownloadManager construction");
         SwitchPerformanceController performance;
         dht_engine_set_cache_path("sdmc:/switch/pipensx/dht.cache");
-        DownloadManager manager("sdmc:/switch/pipensx");
+        BgExternalState bgAtStart;
+        const bool bgActiveAtStart = readBgExternal(bgAtStart);
+        DownloadManager manager("sdmc:/switch/pipensx", true,
+                                bgActiveAtStart);
+        if (bgActiveAtStart) {
+            manager.applyExternalState(
+                bgAtStart.taskId, bgAtStart.state, bgAtStart.downloaded,
+                bgAtStart.total, bgAtStart.speed, bgAtStart.file,
+                bgAtStart.error, bgAtStart.done);
+        }
         SwitchDeployService deploy(manager, "sdmc:/switch/pipensx",
                                    "sdmc:/switch");
         PortUninstallService portUninstall(manager, "sdmc:/switch/pipensx",
@@ -2110,6 +2183,22 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            {
+                static uint64_t lastBgSync = 0;
+                const uint64_t bgNow = now_ms();
+                if (bgNow - lastBgSync >= 1000) {
+                    lastBgSync = bgNow;
+                    BgExternalState bg;
+                    if (readBgExternal(bg)) {
+                        manager.setExternalControl(true);
+                        manager.applyExternalState(
+                            bg.taskId, bg.state, bg.downloaded, bg.total,
+                            bg.speed, bg.file, bg.error, bg.done);
+                    } else {
+                        manager.setExternalControl(false);
+                    }
+                }
+            }
             uiHeartbeat.store(now_ms(), std::memory_order_relaxed);
 
             if (firstFrame) {
@@ -2159,11 +2248,10 @@ int main(int argc, char** argv) {
         // must be joined before the manager dies.
         webServer.shutdown();
         updater.shutdown();
-        // Hand off an active Real-Debrid task to pipensx-bg before the app
-        // tears the manager down. The RD transfer lives in the account, so
-        // the daemon can keep downloading after this process exits. Only on
-        // an orderly app close (HOME -> Close), not on a HOME suspend.
+        // Ask the daemon to take the whole RD queue. It reads
+        // queue.bencode and processes every pending task sequentially.
         {
+            bool anyRd = false;
             const auto handoffTasks = manager.snapshot();
             for (const auto& task : handoffTasks) {
                 if (task.source != pipensx::TaskSource::Debrid ||
@@ -2174,22 +2262,19 @@ int main(int argc, char** argv) {
                     task.status == pipensx::DownloadStatus::Error ||
                     task.status == pipensx::DownloadStatus::Removing)
                     continue;
+                anyRd = true;
+                break;
+            }
+            if (anyRd) {
                 std::ofstream handoff("sdmc:/switch/pipensx-bg/handoff.txt",
                                       std::ios::trunc);
                 if (handoff) {
-                    handoff << "rd-id=" << task.debridId << "\n";
-                    handoff << "name=" << task.name << "\n";
-                    handoff << "storage=sd\n";
-                    handoff << "keep=0\n";
-                    log_msg("[handoff] wrote task=%s rd=%s\n",
-                            task.id.c_str(), task.debridId.c_str());
+                    handoff << "queue=1\n";
+                    log_msg("[handoff] queue requested\n");
                     log_flush();
                 } else {
-                    diagnostic_error("handoff", "write",
-                                     "task=%s error=open failed",
-                                     task.id.c_str());
+                    diagnostic_error("handoff", "write", "error=open failed");
                 }
-                break;
             }
         }
         manager.shutdown();

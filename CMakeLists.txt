@@ -307,10 +307,12 @@ set(PIPENSX_BG_SOURCES
     src/bg/notify.cpp
     src/bg/rd.cpp
     src/bg/curl_init.cpp
+    src/bg/pipe_queue.cpp
     src/install/install_backend_switch.cpp
     src/install/package_stream.cpp
     src/core/util.c
     src/core/sha256.c
+    src/core/bencode.c
     vendor/libnx-ext/libnx-ipcext/source/es.c
     vendor/libnx-ext/libnx-ipcext/source/ns-ext.c
 )

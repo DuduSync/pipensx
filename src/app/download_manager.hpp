@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -389,7 +390,8 @@ public:
         DownloadTask task_;
     };
 
-    explicit DownloadManager(std::string rootPath, bool startWorker = true);
+    explicit DownloadManager(std::string rootPath, bool startWorker = true,
+                             bool externalControl = false);
     ~DownloadManager();
 
     DownloadManager(const DownloadManager&) = delete;
@@ -525,6 +527,17 @@ public:
     void endSystemCleanup();
     // Existence check without the full deep copy snapshot() makes.
     bool hasTask(const std::string& id) const;
+    // The background daemon owns the queue: do not claim tasks locally.
+    void setExternalControl(bool enabled);
+    bool externalControl() const {
+        return externalControl_.load(std::memory_order_relaxed);
+    }
+    // Merge the daemon's shared status into the task rows shown by the UI.
+    void applyExternalState(const std::string& activeTaskId,
+                            const std::string& state, uint64_t downloaded,
+                            uint64_t total, uint64_t speed,
+                            const std::string& file, const std::string& error,
+                            const std::set<std::string>& done);
     std::vector<DownloadTask> snapshot() const;
     std::optional<DownloadTask> snapshot(const std::string& id) const;
     // UI pollers: same as snapshot() without fileSelection / initialPeers /
@@ -697,6 +710,7 @@ private:
     std::string externalDeployTaskId_; // guarded by mutex_
     uint32_t slotBitmap_ = 0;         // guarded by mutex_
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> externalControl_{false};
     std::atomic<install::InstallStorageTarget> installTarget_{
         install::InstallStorageTarget::SdCard};
     bool workerStarted_ = false;

@@ -97,6 +97,9 @@ bool loadJob(const std::string& path, Job& job, std::string& error) {
             job.link = value;
         else if (key == "rd-id")
             job.rdId = value;
+        else if (key == "queue")
+            job.queue = value == "1" || lower(value) == "true" ||
+                         lower(value) == "yes";
         else if (key == "name")
             job.name = value;
         else if (key == "sha256")
@@ -115,6 +118,23 @@ bool loadJob(const std::string& path, Job& job, std::string& error) {
     const bool hasRd = !job.rdId.empty();
     const int sourceCount = (hasUrl ? 1 : 0) + (hasLink ? 1 : 0) +
                             (hasRd ? 1 : 0);
+    if (job.queue) {
+        if (sourceCount != 0) {
+            error = "queue job must not have url=, link= or rd-id=";
+            return false;
+        }
+        job.name = "queue";
+        job.storage = "sd";
+        job.keep = false;
+        if (job.id.empty()) {
+            char id[48];
+            std::snprintf(id, sizeof(id), "queue-%llu",
+                          static_cast<unsigned long long>(now_ms()));
+            job.id = id;
+        }
+        job.id = sanitizeName(job.id);
+        return true;
+    }
     if (sourceCount != 1) {
         error = "job must have exactly one of url=, link=, rd-id=";
         return false;

@@ -13,6 +13,11 @@ struct Job {
     std::string link;
     // Real-Debrid torrent transfer id written by the pipensx handoff.
     std::string rdId;
+    // Internal queue job: process every pending RD task found in the
+    // pipensx queue.bencode, in order.
+    bool queue = false;
+    // App task id, used by the shared status so the app can match its row.
+    std::string taskId;
     // Final file name. Derived from the URL when omitted; the extension
     // decides whether the installer expects plain NSP or NCZ-compressed NSZ.
     std::string name;
