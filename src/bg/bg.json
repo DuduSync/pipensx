@@ -32,7 +32,10 @@
     "ns:rid",
     "ns:rt",
     "ns:ro",
-    "ns:am"
+    "ns:am",
+    "ssl",
+    "ssl:ro",
+    "nifm:u"
   ],
   "kernel_capabilities": [
     {
