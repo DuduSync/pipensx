@@ -1,11 +1,12 @@
 #include <switch.h>
-#include <switch/es.h>
+#include <switch-ipcext.h>
 
 #include <curl/curl.h>
 
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
@@ -189,6 +190,27 @@ void handleJob() {
     processJob(job);
 }
 
+void handleJobSafely() {
+    try {
+        handleJob();
+    } catch (const std::exception& exception) {
+        const std::string message = exception.what();
+        log_msg("[bg] uncaught exception: %s\n", message.c_str());
+        log_flush();
+        pipensx::bg::Status status;
+        status.state = "error";
+        status.error = message;
+        failJob("job.txt", message, status);
+    } catch (...) {
+        log_msg("[bg] uncaught non-std exception\n");
+        log_flush();
+        pipensx::bg::Status status;
+        status.state = "error";
+        status.error = "Unknown failure.";
+        failJob("job.txt", "Unknown failure.", status);
+    }
+}
+
 } // namespace
 
 extern "C" void __libnx_initheap(void) {
@@ -293,7 +315,7 @@ int main(int, char**) {
 
     for (;;) {
         if (fileExists(pipensx::bg::JobPath))
-            handleJob();
+            handleJobSafely();
         svcSleepThread(1000000000ULL);
     }
 }
