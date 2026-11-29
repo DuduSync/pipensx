@@ -95,6 +95,8 @@ bool loadJob(const std::string& path, Job& job, std::string& error) {
             job.url = value;
         else if (key == "link")
             job.link = value;
+        else if (key == "rd-id")
+            job.rdId = value;
         else if (key == "name")
             job.name = value;
         else if (key == "sha256")
@@ -110,31 +112,51 @@ bool loadJob(const std::string& path, Job& job, std::string& error) {
 
     const bool hasUrl = !job.url.empty();
     const bool hasLink = !job.link.empty();
-    if (hasUrl == hasLink) {
-        error = "job.txt must have exactly one of url= (direct file) or link= (Real-Debrid hoster)";
+    const bool hasRd = !job.rdId.empty();
+    const int sourceCount = (hasUrl ? 1 : 0) + (hasLink ? 1 : 0) +
+                            (hasRd ? 1 : 0);
+    if (sourceCount != 1) {
+        error = "job must have exactly one of url=, link=, rd-id=";
         return false;
     }
-    const std::string& source = hasUrl ? job.url : job.link;
-    if (source.compare(0, 8, "https://") != 0 &&
-        source.compare(0, 7, "http://") != 0) {
-        error = "job.url/link must start with https:// (or http:// for a LAN test)";
+    if (hasUrl || hasLink) {
+        const std::string& source = hasUrl ? job.url : job.link;
+        if (source.compare(0, 8, "https://") != 0 &&
+            source.compare(0, 7, "http://") != 0) {
+            error = "job.url/link must start with https:// (or http:// for a LAN test)";
+            return false;
+        }
+    }
+    if (hasRd && job.rdId.find_first_of("/?#") != std::string::npos) {
+        error = "job.rd-id is invalid";
         return false;
     }
     if (job.storage != "sd" && job.storage != "nand")
         job.storage = "sd";
 
     if (job.name.empty()) {
-        job.name = hasUrl ? baseNameFromUrl(job.url) : "package.nsp";
+        if (hasUrl)
+            job.name = baseNameFromUrl(job.url);
+        else if (hasLink)
+            job.name = "package.nsp";
+        else
+            job.name = "rd-" + job.rdId;
     }
-    if (!hasPackageExtension(job.name)) {
-        // A redirect/hoster URL often ends in a random token. Keep the user's
-        // name when it has no extension by appending the plain-NSP default.
-        job.name += ".nsp";
-    }
-    job.name = sanitizeName(job.name);
-    if (!hasPackageExtension(job.name)) {
-        error = "job.name must end with .nsp or .nsz";
-        return false;
+    if (hasUrl || hasLink) {
+        if (!hasPackageExtension(job.name)) {
+            // A redirect/hoster URL often ends in a random token. Keep the
+            // user's name when it has no extension by appending the default.
+            job.name += ".nsp";
+        }
+        job.name = sanitizeName(job.name);
+        if (!hasPackageExtension(job.name)) {
+            error = "job.name must end with .nsp or .nsz";
+            return false;
+        }
+    } else {
+        job.name = sanitizeName(job.name);
+        if (job.name.empty())
+            job.name = "rd-package";
     }
 
     if (job.id.empty()) {

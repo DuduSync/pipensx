@@ -140,16 +140,163 @@ void failJob(const std::string& name, const std::string& error,
         name + " falhou: " + error.substr(0, 90));
     log_msg("[bg] job failed '%s': %s\n", name.c_str(), error.c_str());
     log_flush();
-    std::remove(pipensx::bg::JobFailedPath);
-    std::rename(pipensx::bg::JobPath, pipensx::bg::JobFailedPath);
+}
+
+bool downloadAndInstallOne(const pipensx::bg::Job& job,
+                           pipensx::bg::Status& status,
+                           std::string& error) {
+    using namespace pipensx::bg;
+    status.file = job.name;
+    status.state = "downloading";
+    status.error.clear();
+    status.downloaded = 0;
+    status.total = 0;
+    status.speedBytesPerSecond = 0;
+    writeStatus(status);
+
+    const std::string destination = std::string(DownloadsDir) + "/" + job.name;
+    const bool partial = fileExists(destination + ".part");
+    const u64 existing = fileSize(destination);
+
+    if (existing > 0 && !partial) {
+        log_msg("[bg] reusing complete download '%s' bytes=%llu\n",
+                job.name.c_str(), static_cast<unsigned long long>(existing));
+        status.state = "downloaded";
+        status.downloaded = existing;
+        status.total = existing;
+        writeStatus(status);
+    } else if (!downloadToFile(job, destination, status, error)) {
+        return false;
+    }
+
+    if (!ensureInstallerServices()) {
+        error = "Installer services failed (ncm/ns/es); see daemon.log.";
+        return false;
+    }
+    if (!installPackage(job, destination, status, error))
+        return false;
+
+    if (!job.keep) {
+        std::remove(destination.c_str());
+        std::remove((destination + ".part").c_str());
+    }
+    writeLastResult("installed", job.name, "");
+    writeUltrahandNotification(job.name + " instalado");
+    log_msg("[bg] job installed '%s'\n", job.name.c_str());
+    log_flush();
+    return true;
+}
+
+bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
+    using namespace pipensx::bg;
+    std::string error;
+    status.file = job.name;
+    status.state = "resolving";
+    status.error.clear();
+    status.downloaded = 0;
+    status.total = 0;
+    status.speedBytesPerSecond = 0;
+    writeStatus(status);
+    log_msg("[bg] resolving RD transfer '%s'\n", job.rdId.c_str());
+    log_flush();
+
+    std::string key;
+    if (!readRealDebridKey(key, error)) {
+        failJob(job.name, error, status);
+        return false;
+    }
+    log_msg("[bg] RD key ok\n");
+    log_flush();
+
+    RdTorrentInfo info;
+    for (;;) {
+        if (!getRdTorrentInfo(key, job.rdId, info, error)) {
+            failJob(job.name, error, status);
+            return false;
+        }
+        if (info.status == "waiting_files_selection") {
+            log_msg("[bg] RD selecting all files\n");
+            log_flush();
+            if (!selectAllRdFiles(key, job.rdId, error)) {
+                failJob(job.name, error, status);
+                return false;
+            }
+            status.state = "rd-wait";
+            status.file = job.name;
+            status.error.clear();
+            writeStatus(status);
+            svcSleepThread(5000000000ULL);
+            continue;
+        }
+        if (info.status == "downloaded")
+            break;
+        if (info.status == "error" || info.status == "dead" ||
+            info.status == "magnet_error") {
+            error = "Real-Debrid transfer status: " + info.status;
+            failJob(job.name, error, status);
+            return false;
+        }
+        status.state = "rd-wait";
+        status.file = job.name;
+        status.error.clear();
+        writeStatus(status);
+        log_msg("[bg] RD status=%s; waiting\n", info.status.c_str());
+        log_flush();
+        svcSleepThread(10000000000ULL);
+    }
+
+    if (info.links.empty()) {
+        error = "Real-Debrid returned no links for the selected files.";
+        failJob(job.name, error, status);
+        return false;
+    }
+    log_msg("[bg] RD links=%zu\n", info.links.size());
+    log_flush();
+
+    for (size_t i = 0; i < info.links.size(); ++i) {
+        std::string download;
+        std::string filename;
+        if (!unrestrictWithRealDebrid(key, info.links[i], download, filename,
+                                      error)) {
+            failJob(job.name, error, status);
+            return false;
+        }
+        Job fileJob = job;
+        fileJob.rdId.clear();
+        fileJob.url = download;
+        if (!filename.empty()) {
+            const std::string candidate = sanitizeName(filename);
+            if (isPackageName(candidate))
+                fileJob.name = candidate;
+        }
+        log_msg("[bg] RD file %zu/%zu '%s'\n", i + 1, info.links.size(),
+                fileJob.name.c_str());
+        log_flush();
+        if (!downloadAndInstallOne(fileJob, status, error)) {
+            failJob(fileJob.name, error, status);
+            return false;
+        }
+    }
+
+    status.state = "installed";
+    status.file = job.name;
+    status.error.clear();
+    writeStatus(status);
+    writeLastResult("installed", job.name, "");
+    writeUltrahandNotification(job.name + " instalado");
+    log_msg("[bg] RD transfer installed '%s'\n", job.name.c_str());
+    log_flush();
+    return true;
 }
 
 bool processJob(const pipensx::bg::Job& jobOriginal) {
     using namespace pipensx::bg;
     Job job = jobOriginal;
-
     Status status;
     std::string error;
+
+    if (!job.rdId.empty())
+        return processRdTransfer(job, status);
 
     if (job.url.empty() && !job.link.empty()) {
         status.file = job.name;
@@ -183,74 +330,45 @@ bool processJob(const pipensx::bg::Job& jobOriginal) {
         log_flush();
     }
 
-    status.file = job.name;
-    status.state = "downloading";
-    writeStatus(status);
-
-    const std::string destination =
-        std::string(DownloadsDir) + "/" + job.name;
-    const bool partial = fileExists(destination + ".part");
-    const u64 existing = fileSize(destination);
-
-    if (existing > 0 && !partial) {
-        log_msg("[bg] reusing complete download '%s' bytes=%llu\n",
-                job.name.c_str(), static_cast<unsigned long long>(existing));
-        status.state = "downloaded";
-        status.downloaded = existing;
-        status.total = existing;
-        writeStatus(status);
-    } else if (!downloadToFile(job, destination, status, error)) {
+    if (!downloadAndInstallOne(job, status, error)) {
         failJob(job.name, error, status);
         return false;
     }
-
-    if (!ensureInstallerServices()) {
-        error = "Installer services failed (ncm/ns/es); see daemon.log.";
-        failJob(job.name, error, status);
-        return false;
-    }
-
-    if (!installPackage(job, destination, status, error)) {
-        failJob(job.name, error, status);
-        return false;
-    }
-
-    if (!job.keep) {
-        std::remove(destination.c_str());
-        std::remove((destination + ".part").c_str());
-    }
-    writeLastResult("installed", job.name, "");
-    pipensx::bg::writeUltrahandNotification(job.name + " instalado");
-    log_msg("[bg] job installed '%s'\n", job.name.c_str());
-    log_flush();
-    std::remove(pipensx::bg::JobFailedPath);
-    std::remove(pipensx::bg::JobPath);
     return true;
 }
 
-void handleJob() {
-    // Give an FTP upload a moment to settle before parsing.
+void handleJob(const std::string& path) {
+    using namespace pipensx::bg;
     svcSleepThread(2000000000ULL);
 
-    pipensx::bg::Job job;
+    Job job;
     std::string error;
-    if (!pipensx::bg::loadJob(pipensx::bg::JobPath, job, error)) {
-        pipensx::bg::Status status;
+    if (!loadJob(path, job, error)) {
+        Status status;
         status.state = "error";
         status.error = error;
-        failJob("job.txt", error, status);
+        failJob("job", error, status);
+        const std::string failed = path + ".failed";
+        std::remove(failed.c_str());
+        std::rename(path.c_str(), failed.c_str());
         return;
     }
 
-    log_msg("[bg] job '%s' storage=%s keep=%d\n", job.name.c_str(),
-            job.storage.c_str(), job.keep ? 1 : 0);
+    log_msg("[bg] job '%s' storage=%s keep=%d rd=%s\n", job.name.c_str(),
+            job.storage.c_str(), job.keep ? 1 : 0, job.rdId.c_str());
     log_flush();
-    processJob(job);
+    const bool ok = processJob(job);
+    const std::string failed = path + ".failed";
+    std::remove(failed.c_str());
+    if (ok)
+        std::remove(path.c_str());
+    else
+        std::rename(path.c_str(), failed.c_str());
 }
 
-void handleJobSafely() {
+void handleJobSafely(const std::string& path) {
     try {
-        handleJob();
+        handleJob(path);
     } catch (const std::exception& exception) {
         const std::string message = exception.what();
         log_msg("[bg] uncaught exception: %s\n", message.c_str());
@@ -258,14 +376,20 @@ void handleJobSafely() {
         pipensx::bg::Status status;
         status.state = "error";
         status.error = message;
-        failJob("job.txt", message, status);
+        failJob("job", message, status);
+        const std::string failed = path + ".failed";
+        std::remove(failed.c_str());
+        std::rename(path.c_str(), failed.c_str());
     } catch (...) {
         log_msg("[bg] uncaught non-std exception\n");
         log_flush();
         pipensx::bg::Status status;
         status.state = "error";
         status.error = "Unknown failure.";
-        failJob("job.txt", "Unknown failure.", status);
+        failJob("job", "Unknown failure.", status);
+        const std::string failed = path + ".failed";
+        std::remove(failed.c_str());
+        std::rename(path.c_str(), failed.c_str());
     }
 }
 
@@ -371,8 +495,10 @@ int main(int, char**) {
     pipensx::bg::writeStatus(idle);
 
     for (;;) {
-        if (fileExists(pipensx::bg::JobPath))
-            handleJobSafely();
+        if (fileExists(pipensx::bg::HandoffPath))
+            handleJobSafely(pipensx::bg::HandoffPath);
+        else if (fileExists(pipensx::bg::JobPath))
+            handleJobSafely(pipensx::bg::JobPath);
         svcSleepThread(1000000000ULL);
     }
 }

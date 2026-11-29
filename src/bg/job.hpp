@@ -11,6 +11,8 @@ struct Job {
     // Hoster link (1fichier, MediaFire, Mega, ...) resolved by Real-Debrid
     // using the API key already stored in the pipensx settings.
     std::string link;
+    // Real-Debrid torrent transfer id written by the pipensx handoff.
+    std::string rdId;
     // Final file name. Derived from the URL when omitted; the extension
     // decides whether the installer expects plain NSP or NCZ-compressed NSZ.
     std::string name;

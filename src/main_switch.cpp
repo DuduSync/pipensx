@@ -41,6 +41,7 @@ extern "C" {
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <exception>
 #include <functional>
@@ -2158,6 +2159,39 @@ int main(int argc, char** argv) {
         // must be joined before the manager dies.
         webServer.shutdown();
         updater.shutdown();
+        // Hand off an active Real-Debrid task to pipensx-bg before the app
+        // tears the manager down. The RD transfer lives in the account, so
+        // the daemon can keep downloading after this process exits. Only on
+        // an orderly app close (HOME -> Close), not on a HOME suspend.
+        {
+            const auto handoffTasks = manager.snapshot();
+            for (const auto& task : handoffTasks) {
+                if (task.source != pipensx::TaskSource::Debrid ||
+                    task.debridProvider !=
+                        pipensx::DebridProviderKind::RealDebrid ||
+                    task.debridId.empty() ||
+                    task.status == pipensx::DownloadStatus::Installed ||
+                    task.status == pipensx::DownloadStatus::Error ||
+                    task.status == pipensx::DownloadStatus::Removing)
+                    continue;
+                std::ofstream handoff("sdmc:/switch/pipensx-bg/handoff.txt",
+                                      std::ios::trunc);
+                if (handoff) {
+                    handoff << "rd-id=" << task.debridId << "\n";
+                    handoff << "name=" << task.name << "\n";
+                    handoff << "storage=sd\n";
+                    handoff << "keep=0\n";
+                    log_msg("[handoff] wrote task=%s rd=%s\n",
+                            task.id.c_str(), task.debridId.c_str());
+                    log_flush();
+                } else {
+                    diagnostic_error("handoff", "write",
+                                     "task=%s error=open failed",
+                                     task.id.c_str());
+                }
+                break;
+            }
+        }
         manager.shutdown();
         if (!dht_engine_shutdown())
             diagnostic_error("dht", "shutdown", "sessions remain after manager stop");

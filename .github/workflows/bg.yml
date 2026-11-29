@@ -39,6 +39,9 @@ jobs:
       - name: Build background daemon
         run: make bg
 
+      - name: Build pipensx app
+        run: make switch
+
       - name: Build Ultrahand overlay
         run: |
           git clone --depth 1 https://github.com/WerWolv/libtesla.git /tmp/libtesla
@@ -47,6 +50,7 @@ jobs:
           make -C overlay
           mkdir -p build-switch/bg/switch/.overlays
           cp overlay/pipensx-bg.ovl build-switch/bg/switch/.overlays/pipensx-bg.ovl
+          cp build-switch/pipensx.nro build-switch/bg/switch/pipensx.nro
 
       - name: Package SD layout
         run: |
