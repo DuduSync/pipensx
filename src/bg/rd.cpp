@@ -189,6 +189,10 @@ bool readRealDebridKey(std::string& key, std::string& error) {
 bool unrestrictWithRealDebrid(const std::string& apiKey, const std::string& link,
                               std::string& downloadUrl, std::string& filename,
                               std::string& error) {
+    if (!ensureCurlInitialized()) {
+        error = "curl_global_init failed; network is unavailable.";
+        return false;
+    }
     CURL* escapeHandle = curl_easy_init();
     if (!escapeHandle) {
         error = "curl_easy_init failed.";
