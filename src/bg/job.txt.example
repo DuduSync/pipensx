@@ -1,0 +1,18 @@
+# pipensx-bg job
+#
+# Copy this file to job.txt after editing. The daemon picks it up within a
+# couple of seconds, downloads the package and installs it while the console
+# keeps doing whatever it was doing.
+#
+# url   = direct HTTPS link to ONE .nsp or .nsz file.
+#         A Real-Debrid unrestricted link works. For a LAN test, http:// is
+#         accepted too.
+# name  = final file name. Required when the URL has no .nsp/.nsz extension.
+# storage = sd (default) or nand.
+# keep  = 1 keeps the downloaded package in downloads/ after install.
+# id    = optional stable install-workspace id.
+
+url=https://example.invalid/CHANGE-ME.nsp
+name=Test Game.nsp
+storage=sd
+keep=1

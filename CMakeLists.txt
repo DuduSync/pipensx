@@ -295,6 +295,57 @@ target_compile_options(pipensx_daemon PRIVATE
     -fdata-sections
 )
 
+# Background downloader MVP. Same sysmodule shape as pipensx_daemon, but it
+# owns one job at a time: download an NSP/NSZ to SD, then feed it to the same
+# NCM install backend the app uses, and notify through Ultrahand.
+set(PIPENSX_BG_SOURCES
+    src/bg/bg_main.cpp
+    src/bg/job.cpp
+    src/bg/download.cpp
+    src/bg/install.cpp
+    src/bg/status.cpp
+    src/bg/notify.cpp
+    src/install/install_backend_switch.cpp
+    src/install/package_stream.cpp
+    src/core/util.c
+    src/core/sha256.c
+    vendor/libnx-ext/libnx-ipcext/source/es.c
+    vendor/libnx-ext/libnx-ipcext/source/ns-ext.c
+)
+program_target(pipensx_bg "${PIPENSX_BG_SOURCES}")
+set_target_properties(pipensx_bg PROPERTIES
+    C_STANDARD 11
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(pipensx_bg PRIVATE
+    src
+    src/core
+    src/platform
+    vendor
+    vendor/libnx-ext/libnx-ipcext/include
+    vendor/zstd/lib
+)
+target_compile_definitions(pipensx_bg PRIVATE
+    __SWITCH__
+    PIPENSX_BG_HEAP_MB=32
+)
+target_compile_options(pipensx_bg PRIVATE
+    -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -ffunction-sections
+    -fdata-sections
+)
+target_link_libraries(pipensx_bg PRIVATE
+    pipensx_zstd
+    curl
+    mbedtls
+    mbedx509
+    mbedcrypto
+    z
+)
+
 # H8 client: a throwaway NRO launched from hbmenu while the probe runs.
 program_target(pipensx_probe_client "tools/probe_client.c")
 set_target_properties(pipensx_probe_client PROPERTIES
@@ -440,6 +491,42 @@ add_custom_target(pipensx_daemon_nsp
     DEPENDS pipensx_daemon "${CMAKE_CURRENT_SOURCE_DIR}/src/daemon/daemon.json"
     BYPRODUCTS "${DAEMON_OUT_DIR}/exefs.nsp" "${DAEMON_EXEFS_DIR}/main"
         "${DAEMON_EXEFS_DIR}/main.npdm"
+    VERBATIM
+)
+
+# Background downloader packaging. Not an ALL target: `make switch` must stay
+# the app, `make bg` builds this. No boot2.flag until the MVP survives a
+# hardware run; enable it by hand in ovlSysmodules.
+set(BG_TITLE_ID 00FF0000504E5347)
+set(BG_EXEFS_DIR ${CMAKE_BINARY_DIR}/bg-exefs)
+set(BG_OUT_DIR
+    ${CMAKE_BINARY_DIR}/bg/atmosphere/contents/${BG_TITLE_ID})
+set(BG_SD_DIR ${CMAKE_BINARY_DIR}/bg/switch/pipensx-bg)
+
+add_custom_target(pipensx_bg_nsp
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${BG_EXEFS_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${BG_OUT_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${BG_SD_DIR}"
+    COMMAND ${NX_ELF2NSO_EXE} pipensx_bg.elf "${BG_EXEFS_DIR}/main"
+    COMMAND ${NX_NPDMTOOL_EXE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bg/bg.json"
+        "${BG_EXEFS_DIR}/main.npdm"
+    COMMAND ${NX_BUILD_PFS0_EXE} "${BG_EXEFS_DIR}" "${BG_OUT_DIR}/exefs.nsp"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bg/toolbox.json"
+        "${BG_OUT_DIR}/toolbox.json"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources/ssl/cacert.pem"
+        "${BG_SD_DIR}/cacert.pem"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bg/job.txt.example"
+        "${BG_SD_DIR}/job.txt.example"
+    COMMAND ${CMAKE_COMMAND} -E copy
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bg/README.md"
+        "${BG_SD_DIR}/README.md"
+    DEPENDS pipensx_bg "${CMAKE_CURRENT_SOURCE_DIR}/src/bg/bg.json"
+    BYPRODUCTS "${BG_OUT_DIR}/exefs.nsp" "${BG_EXEFS_DIR}/main"
+        "${BG_EXEFS_DIR}/main.npdm"
     VERBATIM
 )
 

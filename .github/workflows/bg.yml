@@ -1,0 +1,56 @@
+name: bg-mvp
+
+on:
+  push:
+    branches: [bg-mvp]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bg-mvp
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: devkitpro/devkita64:latest
+    env:
+      DEVKITPRO: /opt/devkitpro
+      CMAKE_BUILD_PARALLEL_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates zstd ccache zip
+
+      - name: Install Switch portlibs
+        run: scripts/install_switch_portlibs.sh
+
+      - name: Build background daemon
+        run: make bg
+
+      - name: Package SD layout
+        run: |
+          cd build-switch/bg
+          zip -r ../../pipensx-bg-sd.zip .
+          cd ../..
+          unzip -l pipensx-bg-sd.zip
+
+      - name: Publish test release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bg-mvp
+          name: pipensx-bg MVP
+          prerelease: true
+          overwrite_files: true
+          files: pipensx-bg-sd.zip

@@ -7,7 +7,7 @@ NRO_SRC ?= $(CURDIR)/build-switch/pipensx.nro
 PIPENSX_DAEMON_HEAP_MB ?= 32
 DEPLOY_CLEAN ?= 0
 
-.PHONY: help pc test switch probe daemon clean audit deploy bot-deploy bot-run
+.PHONY: help pc test switch probe daemon bg clean audit deploy bot-deploy bot-run
 
 help:
 	@echo "pipensx build targets:"
@@ -16,6 +16,7 @@ help:
 	@echo "  make switch   Build build-switch/pipensx.nro"
 	@echo "  make probe    Build the sysmodule probe (src/probe/README.md)"
 	@echo "  make daemon   Build the pipensx daemon sysmodule (src/daemon/)"
+	@echo "  make bg       Build the background downloader MVP (src/bg/)"
 	@echo "  make audit    Scan the complete Git history with gitleaks"
 	@echo "  make deploy MTP_DIR='mtp://...' [DEPLOY_CLEAN=1]"
 	@echo "  make bot-deploy Upload build-switch/pipensx.nro to Switch via sys-autopilot-plus"
@@ -49,6 +50,13 @@ daemon: switch
 		-DPIPENSX_DAEMON_HEAP_MB=$(PIPENSX_DAEMON_HEAP_MB) >/dev/null
 	$(CMAKE_BIN) --build build-switch --target pipensx_daemon_nsp --parallel
 	@echo "Daemon SD layout: $(CURDIR)/build-switch/daemon/"
+
+# Background downloader MVP. Deliberately does not depend on `switch`: the CI
+# job only needs this target, and the app build is the slow half.
+bg:
+	$(CMAKE_BIN) -S . -B build-switch >/dev/null
+	$(CMAKE_BIN) --build build-switch --target pipensx_bg_nsp --parallel
+	@echo "BG SD layout: $(CURDIR)/build-switch/bg/"
 
 audit:
 	@command -v gitleaks >/dev/null || { \

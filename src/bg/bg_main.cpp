@@ -1,0 +1,298 @@
+#include <switch.h>
+
+#include <curl/curl.h>
+
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+
+#include "download.hpp"
+#include "install.hpp"
+#include "job.hpp"
+#include "notify.hpp"
+#include "paths.hpp"
+#include "status.hpp"
+
+extern "C" {
+#include "core/util.h"
+}
+
+u32 __nx_applet_type = AppletType_None;
+u32 __nx_fs_num_sessions = 1;
+u32 __nx_time_service_type = TimeServiceType_System;
+
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+
+#ifndef PIPENSX_BG_HEAP_MB
+#define PIPENSX_BG_HEAP_MB 32
+#endif
+
+namespace {
+
+u64 g_heapAsked = (u64)PIPENSX_BG_HEAP_MB * 1024 * 1024;
+u64 g_heapGranted = 0;
+
+Result g_rcSetsys = 0xFFFFFFFF, g_rcFs = 0xFFFFFFFF, g_rcTime = 0xFFFFFFFF,
+       g_rcSocket = 0xFFFFFFFF;
+Result g_rcCsrng = 0xFFFFFFFF, g_rcNifm = 0xFFFFFFFF, g_rcNcm = 0xFFFFFFFF,
+       g_rcNs = 0xFFFFFFFF, g_rcEs = 0xFFFFFFFF;
+CURLcode g_rcCurl = CURLE_OK;
+bool g_sdmcMounted = false;
+NifmRequest g_nifmRequest;
+bool g_nifmRequestOpen = false;
+
+constexpr u64 kHeapStep = 2ull * 1024ull * 1024ull;
+constexpr u64 kHeapMin = 2ull * 1024ull * 1024ull;
+
+u64 claimHeap(u64 want) {
+    for (u64 size = want; size > g_heapGranted; size -= kHeapStep) {
+        void* base = nullptr;
+        if (R_SUCCEEDED(svcSetHeapSize(&base, size))) {
+            fake_heap_start = static_cast<char*>(base);
+            fake_heap_end = static_cast<char*>(base) + size;
+            g_heapGranted = size;
+            return size;
+        }
+        if (size < kHeapMin + kHeapStep)
+            break;
+    }
+    return g_heapGranted;
+}
+
+void ensureDir(const char* path) {
+    mkdir(path, 0777);
+}
+
+void ensureDirectories() {
+    ensureDir("sdmc:/switch");
+    ensureDir(pipensx::bg::Root);
+    ensureDir(pipensx::bg::DownloadsDir);
+    ensureDir("sdmc:/switch/pipensx");
+    ensureDir(pipensx::bg::InstallTempRoot);
+    ensureDir("sdmc:/config");
+    ensureDir("sdmc:/config/ultrahand");
+    ensureDir(pipensx::bg::NotificationsDir);
+}
+
+bool fileExists(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    return static_cast<bool>(input);
+}
+
+u64 fileSize(const std::string& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input)
+        return 0;
+    const std::streamoff size = input.tellg();
+    return size > 0 ? static_cast<u64>(size) : 0;
+}
+
+void writeLastResult(const std::string& state, const std::string& file,
+                     const std::string& error) {
+    std::ofstream out(pipensx::bg::LastResultPath, std::ios::trunc);
+    if (!out)
+        return;
+    out << "state=" << state << "\n";
+    out << "file=" << file << "\n";
+    out << "error=" << error << "\n";
+}
+
+void submitNifmRequest() {
+    if (R_FAILED(g_rcNifm))
+        return;
+    const Result created = nifmCreateRequest(&g_nifmRequest, true);
+    log_msg("[bg] nifm CreateRequest rc=0x%x\n", created);
+    if (R_FAILED(created))
+        return;
+    g_nifmRequestOpen = true;
+    const Result submitted = nifmRequestSubmit(&g_nifmRequest);
+    log_msg("[bg] nifm Submit rc=0x%x\n", submitted);
+}
+
+void failJob(const std::string& name, const std::string& error,
+             pipensx::bg::Status& status) {
+    status.state = "error";
+    status.error = error;
+    pipensx::bg::writeStatus(status);
+    writeLastResult("error", name, error);
+    pipensx::bg::writeUltrahandNotification(
+        name + " falhou: " + error.substr(0, 90));
+    log_msg("[bg] job failed '%s': %s\n", name.c_str(), error.c_str());
+    log_flush();
+    std::remove(pipensx::bg::JobFailedPath);
+    std::rename(pipensx::bg::JobPath, pipensx::bg::JobFailedPath);
+}
+
+bool processJob(const pipensx::bg::Job& job) {
+    pipensx::bg::Status status;
+    status.file = job.name;
+    pipensx::bg::writeStatus(status);
+
+    const std::string destination =
+        std::string(pipensx::bg::DownloadsDir) + "/" + job.name;
+    const bool partial = fileExists(destination + ".part");
+    const u64 existing = fileSize(destination);
+
+    std::string error;
+    if (existing > 0 && !partial) {
+        log_msg("[bg] reusing complete download '%s' bytes=%llu\n",
+                job.name.c_str(), static_cast<unsigned long long>(existing));
+        status.state = "downloaded";
+        status.downloaded = existing;
+        status.total = existing;
+        pipensx::bg::writeStatus(status);
+    } else if (!pipensx::bg::downloadToFile(job, destination, status, error)) {
+        failJob(job.name, error, status);
+        return false;
+    }
+
+    if (!pipensx::bg::installPackage(job, destination, status, error)) {
+        failJob(job.name, error, status);
+        return false;
+    }
+
+    if (!job.keep) {
+        std::remove(destination.c_str());
+        std::remove((destination + ".part").c_str());
+    }
+    writeLastResult("installed", job.name, "");
+    pipensx::bg::writeUltrahandNotification(job.name + " instalado");
+    log_msg("[bg] job installed '%s'\n", job.name.c_str());
+    log_flush();
+    std::remove(pipensx::bg::JobFailedPath);
+    std::remove(pipensx::bg::JobPath);
+    return true;
+}
+
+void handleJob() {
+    // Give an FTP upload a moment to settle before parsing.
+    svcSleepThread(2000000000ULL);
+
+    pipensx::bg::Job job;
+    std::string error;
+    if (!pipensx::bg::loadJob(pipensx::bg::JobPath, job, error)) {
+        pipensx::bg::Status status;
+        status.state = "error";
+        status.error = error;
+        failJob("job.txt", error, status);
+        return;
+    }
+
+    log_msg("[bg] job '%s' storage=%s keep=%d\n", job.name.c_str(),
+            job.storage.c_str(), job.keep ? 1 : 0);
+    log_flush();
+    processJob(job);
+}
+
+} // namespace
+
+extern "C" void __libnx_initheap(void) {
+    claimHeap(g_heapAsked);
+}
+
+extern "C" void __appInit(void) {
+    static const SocketInitConfig socketConfig = {
+        .tcp_tx_buf_size = 0x4000,
+        .tcp_rx_buf_size = 0x8000,
+        .tcp_tx_buf_max_size = 0x8000,
+        .tcp_rx_buf_max_size = 0x20000,
+        .udp_tx_buf_size = 0x2400,
+        .udp_rx_buf_size = 0xA500,
+        .sb_efficiency = 4,
+        .num_bsd_sessions = 8,
+        .bsd_service_type = BsdServiceType_System,
+    };
+
+    smInitialize();
+
+    g_rcSetsys = setsysInitialize();
+    if (R_SUCCEEDED(g_rcSetsys)) {
+        SetSysFirmwareVersion fw {};
+        if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
+            hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+        setsysExit();
+    }
+
+    g_rcFs = fsInitialize();
+    if (R_SUCCEEDED(g_rcFs)) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (fsdevMountSdmc() == 0) {
+                g_sdmcMounted = true;
+                break;
+            }
+            svcSleepThread(500000000ULL);
+        }
+    }
+
+    g_rcTime = timeInitialize();
+    g_rcSocket = socketInitialize(&socketConfig);
+    g_rcCsrng = csrngInitialize();
+    g_rcNifm = nifmInitialize(NifmServiceType_System);
+    g_rcNcm = ncmInitialize();
+    g_rcNs = nsInitialize();
+    g_rcEs = esInitialize();
+
+    signal(SIGPIPE, SIG_IGN);
+    g_rcCurl = curl_global_init(CURL_GLOBAL_DEFAULT);
+}
+
+extern "C" void __appExit(void) {
+    curl_global_cleanup();
+    if (g_nifmRequestOpen)
+        nifmRequestClose(&g_nifmRequest);
+    if (R_SUCCEEDED(g_rcEs))
+        esExit();
+    if (R_SUCCEEDED(g_rcNs))
+        nsExit();
+    if (R_SUCCEEDED(g_rcNcm))
+        ncmExit();
+    if (R_SUCCEEDED(g_rcNifm))
+        nifmExit();
+    if (R_SUCCEEDED(g_rcCsrng))
+        csrngExit();
+    if (R_SUCCEEDED(g_rcSocket))
+        socketExit();
+    if (R_SUCCEEDED(g_rcTime))
+        timeExit();
+    if (g_sdmcMounted)
+        fsdevUnmountAll();
+    if (R_SUCCEEDED(g_rcFs))
+        fsExit();
+    smExit();
+}
+
+int main(int, char**) {
+    ensureDirectories();
+    if (g_sdmcMounted)
+        log_init(pipensx::bg::LogPath);
+
+    log_msg("[bg] start heap=%llu/%llu sdmc=%d rc setsys=0x%x fs=0x%x "
+            "time=0x%x socket=0x%x csrng=0x%x nifm=0x%x ncm=0x%x "
+            "ns=0x%x es=0x%x curl=%d\n",
+            static_cast<unsigned long long>(g_heapGranted),
+            static_cast<unsigned long long>(g_heapAsked),
+            g_sdmcMounted ? 1 : 0, g_rcSetsys, g_rcFs, g_rcTime, g_rcSocket,
+            g_rcCsrng, g_rcNifm, g_rcNcm, g_rcNs, g_rcEs,
+            static_cast<int>(g_rcCurl));
+
+    if (R_FAILED(g_rcFs) || !g_sdmcMounted) {
+        // Nothing can be logged to SD; park instead of crashing the boot.
+        for (;;)
+            svcSleepThread(1000000000ULL);
+    }
+
+    submitNifmRequest();
+
+    pipensx::bg::Status idle;
+    pipensx::bg::writeStatus(idle);
+
+    for (;;) {
+        if (fileExists(pipensx::bg::JobPath))
+            handleJob();
+        svcSleepThread(1000000000ULL);
+    }
+}
