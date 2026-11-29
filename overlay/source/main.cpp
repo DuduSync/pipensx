@@ -190,6 +190,16 @@ private:
 
 class PipensxOverlay : public tsl::Overlay {
 public:
+    // libtesla initializes the fs service but does not mount sdmc. Without
+    // this, status.txt is unreadable and the overlay stays "offline".
+    void initServices() override {
+        fsdevMountSdmc();
+    }
+
+    void exitServices() override {
+        fsdevUnmountDevice("sdmc");
+    }
+
     std::unique_ptr<tsl::Gui> loadInitialGui() override {
         return initially<PipensxGui>();
     }
