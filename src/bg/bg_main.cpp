@@ -1,8 +1,6 @@
 #include <switch.h>
 #include <switch-ipcext.h>
 
-#include <curl/curl.h>
-
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -43,7 +41,6 @@ Result g_rcSetsys = 0xFFFFFFFF, g_rcFs = 0xFFFFFFFF, g_rcTime = 0xFFFFFFFF,
        g_rcSocket = 0xFFFFFFFF;
 Result g_rcCsrng = 0xFFFFFFFF, g_rcNifm = 0xFFFFFFFF, g_rcNcm = 0xFFFFFFFF,
        g_rcNs = 0xFFFFFFFF, g_rcEs = 0xFFFFFFFF;
-CURLcode g_rcCurl = CURLE_OK;
 bool g_sdmcMounted = false;
 bool g_installerServicesReady = false;
 NifmRequest g_nifmRequest;
@@ -155,13 +152,24 @@ bool processJob(const pipensx::bg::Job& jobOriginal) {
     std::string error;
 
     if (job.url.empty() && !job.link.empty()) {
+        status.file = job.name;
+        status.state = "resolving";
+        writeStatus(status);
+        log_msg("[bg] resolving Real-Debrid link\n");
+        log_flush();
         std::string key;
         std::string download;
         std::string filename;
-        if (!readRealDebridKey(key, error) ||
-            !unrestrictWithRealDebrid(key, job.link, download, filename,
+        log_msg("[bg] reading RD key from settings.json\n");
+        log_flush();
+        if (!readRealDebridKey(key, error)) {
+            failJob(job.name, error, status);
+            return false;
+        }
+        log_msg("[bg] RD key ok\n");
+        log_flush();
+        if (!unrestrictWithRealDebrid(key, job.link, download, filename,
                                       error)) {
-            status.file = job.name;
             failJob(job.name, error, status);
             return false;
         }
@@ -312,11 +320,9 @@ extern "C" void __appInit(void) {
     // They are started lazily by ensureInstallerServices(), only when a job
     // actually needs to install something.
     signal(SIGPIPE, SIG_IGN);
-    g_rcCurl = curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
 extern "C" void __appExit(void) {
-    curl_global_cleanup();
     if (g_nifmRequestOpen)
         nifmRequestClose(&g_nifmRequest);
     if (R_SUCCEEDED(g_rcEs))
@@ -347,12 +353,11 @@ int main(int, char**) {
 
     log_msg("[bg] start heap=%llu/%llu sdmc=%d rc setsys=0x%x fs=0x%x "
             "time=0x%x socket=0x%x csrng=0x%x nifm=0x%x ncm=0x%x "
-            "ns=0x%x es=0x%x curl=%d\n",
+            "ns=0x%x es=0x%x\n",
             static_cast<unsigned long long>(g_heapGranted),
             static_cast<unsigned long long>(g_heapAsked),
             g_sdmcMounted ? 1 : 0, g_rcSetsys, g_rcFs, g_rcTime, g_rcSocket,
-            g_rcCsrng, g_rcNifm, g_rcNcm, g_rcNs, g_rcEs,
-            static_cast<int>(g_rcCurl));
+            g_rcCsrng, g_rcNifm, g_rcNcm, g_rcNs, g_rcEs);
 
     if (R_FAILED(g_rcFs) || !g_sdmcMounted) {
         // Nothing can be logged to SD; park instead of crashing the boot.

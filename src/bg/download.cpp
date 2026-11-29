@@ -1,4 +1,5 @@
 #include "download.hpp"
+#include "curl_init.hpp"
 #include "paths.hpp"
 
 #include <curl/curl.h>
@@ -159,6 +160,10 @@ uint64_t fileSize(const std::string& path) {
 
 bool downloadToFile(const Job& job, const std::string& destination,
                     Status& status, std::string& error) {
+    if (!ensureCurlInitialized()) {
+        error = "curl_global_init failed; network is unavailable.";
+        return false;
+    }
     const std::string partPath = destination + ".part";
     const uint64_t resumeFrom = fileSize(partPath);
 

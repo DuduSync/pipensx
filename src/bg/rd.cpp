@@ -1,4 +1,5 @@
 #include "rd.hpp"
+#include "curl_init.hpp"
 #include "paths.hpp"
 
 #include <curl/curl.h>
@@ -88,6 +89,10 @@ size_t writeString(char* data, size_t size, size_t count, void* userdata) {
 bool httpPost(const std::string& url, const std::string& apiKey,
               const std::string& form, std::string& response,
               long& httpCode, std::string& error) {
+    if (!ensureCurlInitialized()) {
+        error = "curl_global_init failed; network is unavailable.";
+        return false;
+    }
     CURL* curl = curl_easy_init();
     if (!curl) {
         error = "curl_easy_init failed.";
