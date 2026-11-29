@@ -45,6 +45,7 @@ Result g_rcCsrng = 0xFFFFFFFF, g_rcNifm = 0xFFFFFFFF, g_rcNcm = 0xFFFFFFFF,
        g_rcNs = 0xFFFFFFFF, g_rcEs = 0xFFFFFFFF;
 CURLcode g_rcCurl = CURLE_OK;
 bool g_sdmcMounted = false;
+bool g_installerServicesReady = false;
 NifmRequest g_nifmRequest;
 bool g_nifmRequestOpen = false;
 
@@ -116,6 +117,22 @@ void submitNifmRequest() {
     log_msg("[bg] nifm Submit rc=0x%x\n", submitted);
 }
 
+bool ensureInstallerServices() {
+    if (g_installerServicesReady) {
+        return R_SUCCEEDED(g_rcNcm) && R_SUCCEEDED(g_rcNs) &&
+               R_SUCCEEDED(g_rcEs);
+    }
+    g_rcNcm = ncmInitialize();
+    g_rcNs = nsInitialize();
+    g_rcEs = esInitialize();
+    g_installerServicesReady = true;
+    log_msg("[bg] installer services ncm=0x%x ns=0x%x es=0x%x\n",
+            g_rcNcm, g_rcNs, g_rcEs);
+    log_flush();
+    return R_SUCCEEDED(g_rcNcm) && R_SUCCEEDED(g_rcNs) &&
+           R_SUCCEEDED(g_rcEs);
+}
+
 void failJob(const std::string& name, const std::string& error,
              pipensx::bg::Status& status) {
     status.state = "error";
@@ -175,6 +192,12 @@ bool processJob(const pipensx::bg::Job& jobOriginal) {
         status.total = existing;
         writeStatus(status);
     } else if (!downloadToFile(job, destination, status, error)) {
+        failJob(job.name, error, status);
+        return false;
+    }
+
+    if (!ensureInstallerServices()) {
+        error = "Installer services failed (ncm/ns/es); see daemon.log.";
         failJob(job.name, error, status);
         return false;
     }
@@ -282,10 +305,12 @@ extern "C" void __appInit(void) {
     g_rcSocket = socketInitialize(&socketConfig);
     g_rcCsrng = csrngInitialize();
     g_rcNifm = nifmInitialize(NifmServiceType_System);
-    g_rcNcm = ncmInitialize();
-    g_rcNs = nsInitialize();
-    g_rcEs = esInitialize();
 
+    // ncm/ns/es are deliberately NOT initialized at boot. A sysmodule that
+    // talks to the application manager while the console is still bringing
+    // services up can take `am` down with it (2001-0132 / am-sysmodule).
+    // They are started lazily by ensureInstallerServices(), only when a job
+    // actually needs to install something.
     signal(SIGPIPE, SIG_IGN);
     g_rcCurl = curl_global_init(CURL_GLOBAL_DEFAULT);
 }
