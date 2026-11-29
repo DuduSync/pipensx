@@ -323,6 +323,7 @@ target_include_directories(pipensx_bg PRIVATE
     src/core
     src/platform
     vendor
+    vendor/libnx-ext/libnx-ext/include
     vendor/libnx-ext/libnx-ipcext/include
     vendor/zstd/lib
 )

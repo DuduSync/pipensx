@@ -1,4 +1,5 @@
 #include <switch.h>
+#include <switch/es.h>
 
 #include <curl/curl.h>
 
