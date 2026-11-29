@@ -26,7 +26,6 @@
     "csrng",
     "ncm",
     "es",
-    "es:updater",
     "ns:am2",
     "ns:ec",
     "ns:web",
