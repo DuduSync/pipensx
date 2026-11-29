@@ -14,5 +14,6 @@ inline constexpr const char* LastResultPath = "sdmc:/switch/pipensx-bg/last-resu
 inline constexpr const char* CaBundlePath = "sdmc:/switch/pipensx-bg/cacert.pem";
 inline constexpr const char* NotificationsDir = "sdmc:/config/ultrahand/notifications";
 inline constexpr const char* InstallTempRoot = "sdmc:/switch/pipensx/install-temp";
+inline constexpr const char* RdSettingsPath = "sdmc:/switch/pipensx/settings.json";
 
 } // namespace pipensx::bg

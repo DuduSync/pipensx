@@ -305,6 +305,7 @@ set(PIPENSX_BG_SOURCES
     src/bg/install.cpp
     src/bg/status.cpp
     src/bg/notify.cpp
+    src/bg/rd.cpp
     src/install/install_backend_switch.cpp
     src/install/package_stream.cpp
     src/core/util.c

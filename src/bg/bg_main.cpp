@@ -16,6 +16,7 @@
 #include "job.hpp"
 #include "notify.hpp"
 #include "paths.hpp"
+#include "rd.hpp"
 #include "status.hpp"
 
 extern "C" {
@@ -129,30 +130,56 @@ void failJob(const std::string& name, const std::string& error,
     std::rename(pipensx::bg::JobPath, pipensx::bg::JobFailedPath);
 }
 
-bool processJob(const pipensx::bg::Job& job) {
-    pipensx::bg::Status status;
+bool processJob(const pipensx::bg::Job& jobOriginal) {
+    using namespace pipensx::bg;
+    Job job = jobOriginal;
+
+    Status status;
+    std::string error;
+
+    if (job.url.empty() && !job.link.empty()) {
+        std::string key;
+        std::string download;
+        std::string filename;
+        if (!readRealDebridKey(key, error) ||
+            !unrestrictWithRealDebrid(key, job.link, download, filename,
+                                      error)) {
+            status.file = job.name;
+            failJob(job.name, error, status);
+            return false;
+        }
+        job.url = download;
+        if (!filename.empty()) {
+            const std::string candidate = sanitizeName(filename);
+            if (isPackageName(candidate))
+                job.name = candidate;
+        }
+        log_msg("[bg] Real-Debrid resolved '%s'\n", job.name.c_str());
+        log_flush();
+    }
+
     status.file = job.name;
-    pipensx::bg::writeStatus(status);
+    status.state = "downloading";
+    writeStatus(status);
 
     const std::string destination =
-        std::string(pipensx::bg::DownloadsDir) + "/" + job.name;
+        std::string(DownloadsDir) + "/" + job.name;
     const bool partial = fileExists(destination + ".part");
     const u64 existing = fileSize(destination);
 
-    std::string error;
     if (existing > 0 && !partial) {
         log_msg("[bg] reusing complete download '%s' bytes=%llu\n",
                 job.name.c_str(), static_cast<unsigned long long>(existing));
         status.state = "downloaded";
         status.downloaded = existing;
         status.total = existing;
-        pipensx::bg::writeStatus(status);
-    } else if (!pipensx::bg::downloadToFile(job, destination, status, error)) {
+        writeStatus(status);
+    } else if (!downloadToFile(job, destination, status, error)) {
         failJob(job.name, error, status);
         return false;
     }
 
-    if (!pipensx::bg::installPackage(job, destination, status, error)) {
+    if (!installPackage(job, destination, status, error)) {
         failJob(job.name, error, status);
         return false;
     }

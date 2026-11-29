@@ -21,13 +21,22 @@ estiver ligado, desligue e ligue de novo para reiniciar o processo.
 
 ## Job
 
-Copie `job.txt.example` para `job.txt`, edite e salve. Exemplo:
+Copie `job.txt.example` para `job.txt`, edite e salve. Exemplo com link de
+hoster (1fichier, MediaFire, Mega) usando a chave do Real-Debrid que já está
+no `switch/pipensx/settings.json`:
 
 ```
-url=https://link-direto-do-real-debrid/game.nsp
+link=https://1fichier.com/?xxxxxxxx
 name=Game.nsp
 storage=sd
 keep=1
+```
+
+Ou um link direto:
+
+```
+url=https://link-direto/game.nsp
+name=Game.nsp
 ```
 
 O daemon lê o arquivo em até ~3 s, baixa para
@@ -47,7 +56,7 @@ Se falhar, o job vira `job.failed` e o erro fica em `status.txt` e
 ## Limites desta versão
 
 - Um arquivo por job (sem base + update + DLC automáticos).
-- Sem magnet/RD API: use o link direto do arquivo.
+- Sem magnet/torrent: use um link de hoster (1fichier, MediaFire, Mega) ou um link direto.
 - Instala no SD por padrão; `storage=nand` existe mas não é recomendado.
 - O pacote fica no SD durante o download e a instalação (espaço duplo).
 - Sem download durante o sono; o console precisa estar acordado.

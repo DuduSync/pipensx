@@ -4,15 +4,18 @@
 # couple of seconds, downloads the package and installs it while the console
 # keeps doing whatever it was doing.
 #
-# url   = direct HTTPS link to ONE .nsp or .nsz file.
-#         A Real-Debrid unrestricted link works. For a LAN test, http:// is
-#         accepted too.
-# name  = final file name. Required when the URL has no .nsp/.nsz extension.
+# Use exactly one of:
+#   url  = direct HTTPS link to ONE .nsp or .nsz file.
+#   link = hoster page (1fichier, MediaFire, Mega, ...). The daemon reads the
+#          Real-Debrid API key already stored in pipensx settings.json and
+#          resolves it to a direct link.
+#
+# name  = final file name. Required when the URL/link has no .nsp/.nsz ending.
 # storage = sd (default) or nand.
 # keep  = 1 keeps the downloaded package in downloads/ after install.
 # id    = optional stable install-workspace id.
 
-url=https://example.invalid/CHANGE-ME.nsp
+link=https://1fichier.com/?CHANGE-ME
 name=Test Game.nsp
 storage=sd
 keep=1

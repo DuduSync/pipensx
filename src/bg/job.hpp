@@ -8,6 +8,9 @@ struct Job {
     // Direct HTTPS link to one package (NSP or NSZ). A Real-Debrid
     // unrestricted link is exactly this.
     std::string url;
+    // Hoster link (1fichier, MediaFire, Mega, ...) resolved by Real-Debrid
+    // using the API key already stored in the pipensx settings.
+    std::string link;
     // Final file name. Derived from the URL when omitted; the extension
     // decides whether the installer expects plain NSP or NCZ-compressed NSZ.
     std::string name;
@@ -27,5 +30,8 @@ bool loadJob(const std::string& path, Job& job, std::string& error);
 // Replaces anything that could escape the downloads folder or confuse the
 // installer's per-task workspace. Keeps UTF-8 bytes and .-_.
 std::string sanitizeName(const std::string& name);
+
+// True when the name ends in .nsp or .nsz (case-insensitive).
+bool isPackageName(const std::string& name);
 
 } // namespace pipensx::bg

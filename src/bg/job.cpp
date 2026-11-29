@@ -48,6 +48,10 @@ bool hasPackageExtension(const std::string& name) {
 
 } // namespace
 
+bool isPackageName(const std::string& name) {
+    return hasPackageExtension(name);
+}
+
 std::string sanitizeName(const std::string& name) {
     std::string result;
     result.reserve(name.size());
@@ -89,6 +93,8 @@ bool loadJob(const std::string& path, Job& job, std::string& error) {
         const std::string value = trim(line.substr(equals + 1));
         if (key == "url")
             job.url = value;
+        else if (key == "link")
+            job.link = value;
         else if (key == "name")
             job.name = value;
         else if (key == "sha256")
@@ -102,19 +108,27 @@ bool loadJob(const std::string& path, Job& job, std::string& error) {
                        lower(value) == "yes";
     }
 
-    if (job.url.compare(0, 8, "https://") != 0 &&
-        job.url.compare(0, 7, "http://") != 0) {
-        error = "job.url must start with https:// (or http:// for a LAN test)";
+    const bool hasUrl = !job.url.empty();
+    const bool hasLink = !job.link.empty();
+    if (hasUrl == hasLink) {
+        error = "job.txt must have exactly one of url= (direct file) or link= (Real-Debrid hoster)";
+        return false;
+    }
+    const std::string& source = hasUrl ? job.url : job.link;
+    if (source.compare(0, 8, "https://") != 0 &&
+        source.compare(0, 7, "http://") != 0) {
+        error = "job.url/link must start with https:// (or http:// for a LAN test)";
         return false;
     }
     if (job.storage != "sd" && job.storage != "nand")
         job.storage = "sd";
 
-    if (job.name.empty())
-        job.name = baseNameFromUrl(job.url);
+    if (job.name.empty()) {
+        job.name = hasUrl ? baseNameFromUrl(job.url) : "package.nsp";
+    }
     if (!hasPackageExtension(job.name)) {
-        // A redirect URL often ends in a random token. Keep the user's name
-        // when it has no extension by appending the plain-NSP default.
+        // A redirect/hoster URL often ends in a random token. Keep the user's
+        // name when it has no extension by appending the plain-NSP default.
         job.name += ".nsp";
     }
     job.name = sanitizeName(job.name);
