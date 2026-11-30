@@ -46,6 +46,7 @@ Result g_rcCsrng = 0xFFFFFFFF, g_rcNifm = 0xFFFFFFFF, g_rcNcm = 0xFFFFFFFF,
        g_rcNs = 0xFFFFFFFF, g_rcEs = 0xFFFFFFFF;
 bool g_sdmcMounted = false;
 bool g_installerServicesReady = false;
+std::set<std::string> g_failedTasks;
 NifmRequest g_nifmRequest;
 bool g_nifmRequestOpen = false;
 
@@ -315,7 +316,6 @@ void appendDone(const std::string& taskId) {
 bool processQueue() {
     using namespace pipensx::bg;
     std::set<std::string> done = readDoneSet();
-    std::set<std::string> attempted;
     for (;;) {
         std::vector<PipeTask> tasks;
         std::string error;
@@ -328,7 +328,7 @@ bool processQueue() {
         }
         const PipeTask* next = nullptr;
         for (const auto& task : tasks) {
-            if (done.count(task.id) || attempted.count(task.id))
+            if (done.count(task.id) || g_failedTasks.count(task.id))
                 continue;
             next = &task;
             break;
@@ -356,7 +356,10 @@ bool processQueue() {
             done.insert(job.taskId);
             appendDone(job.taskId);
         } else {
-            attempted.insert(job.taskId);
+            // Keep a failed task out of the 5 s queue poll. A daemon restart
+            // clears the session set and retries it; the app row keeps the
+            // error visible.
+            g_failedTasks.insert(job.taskId);
         }
     }
     return true;
@@ -479,8 +482,8 @@ extern "C" void __appInit(void) {
     static const SocketInitConfig socketConfig = {
         .tcp_tx_buf_size = 0x4000,
         .tcp_rx_buf_size = 0x8000,
-        .tcp_tx_buf_max_size = 0x8000,
-        .tcp_rx_buf_max_size = 0x20000,
+        .tcp_tx_buf_max_size = 0x20000,
+        .tcp_rx_buf_max_size = 0x100000,
         .udp_tx_buf_size = 0x2400,
         .udp_rx_buf_size = 0xA500,
         .sb_efficiency = 4,

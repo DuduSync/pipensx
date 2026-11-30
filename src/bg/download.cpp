@@ -1,5 +1,6 @@
 #include "download.hpp"
 #include "curl_init.hpp"
+#include "app/curl_https.hpp"
 #include "paths.hpp"
 
 #include <curl/curl.h>
@@ -203,17 +204,12 @@ bool downloadToFile(const Job& job, const std::string& destination,
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 512L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 120L);
-    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
-    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 300L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "pipensx-bg/0.1");
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
-                     CURLPROTO_HTTP | CURLPROTO_HTTPS);
-    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
-                     CURLPROTO_HTTP | CURLPROTO_HTTPS);
+    pipensx::curlPinScheme(curl, job.url);
+    pipensx::CurlSocketTuning tuning;
+    pipensx::curlTuneDownloadSocket(curl, &tuning);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlError);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headerCallback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);

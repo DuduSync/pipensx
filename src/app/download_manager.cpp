@@ -3035,7 +3035,8 @@ void DownloadManager::runDebridTask(const ClaimedTask& claim) {
     }
 
     auto shouldStop = [this, &activeId] {
-        if (stopping_)
+        if (stopping_ ||
+            externalControl_.load(std::memory_order_relaxed))
             return true;
         std::unique_lock<std::mutex> lock(mutex_);
         const DownloadTask* task = findLocked(activeId);
@@ -3384,7 +3385,8 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
     bool lastFreeze = false;
     uint64_t lastCheckpointBytes = 0;
     bool downloadingSeen = false;
-    while (!stopping_) {
+    while (!stopping_ &&
+           !externalControl_.load(std::memory_order_relaxed)) {
         torrent_set_upload_enabled(torrent, liveSeedingEnabled_.load());
         if (mode == TransferMode::StreamInstall && liveSeedingEnabled_.load())
             torrent_set_seed_cache_limit(torrent, coordinator->seedCacheBytes());
@@ -3679,7 +3681,9 @@ void DownloadManager::runTask(RunnerSlot* slot, ClaimedTask claim) {
             }
         }
         log_msg("[seed] task=%s upload-only until exit or next transfer\n", activeId.c_str());
-        while (!stopping_ && torrentingEnabled_.load() && liveSeedingEnabled_.load()) {
+        while (!stopping_ &&
+               !externalControl_.load(std::memory_order_relaxed) &&
+               torrentingEnabled_.load() && liveSeedingEnabled_.load()) {
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 const DownloadTask* task = findLocked(activeId);
