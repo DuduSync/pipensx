@@ -59,11 +59,9 @@ jobs:
           cd ../..
           unzip -l pipensx-bg-sd.zip
 
-      - name: Publish test release
-        uses: softprops/action-gh-release@v2
+      - name: Upload known-good artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: bg-mvp
-          name: pipensx-bg MVP
-          prerelease: true
-          overwrite_files: true
-          files: pipensx-bg-sd.zip
+          name: pipensx-bg-known-good
+          path: pipensx-bg-sd.zip
+          retention-days: 30
