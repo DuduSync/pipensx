@@ -320,10 +320,10 @@ bool processQueue() {
         std::vector<PipeTask> tasks;
         std::string error;
         if (!readPipeQueue(PipeQueuePath, tasks, error)) {
-            log_msg("[bg] queue: %s\n", error.c_str());
-            log_flush();
             if (error.find("no pending") != std::string::npos)
                 return true;
+            log_msg("[bg] queue: %s\n", error.c_str());
+            log_flush();
             return false;
         }
         const PipeTask* next = nullptr;
@@ -570,12 +570,17 @@ int main(int, char**) {
     pipensx::bg::Status idle;
     pipensx::bg::writeStatus(idle);
 
+    uint64_t lastQueuePoll = 0;
     for (;;) {
         pipensx::bg::writeHeartbeat();
         if (fileExists(pipensx::bg::HandoffPath))
             handleJobSafely(pipensx::bg::HandoffPath);
         else if (fileExists(pipensx::bg::JobPath))
             handleJobSafely(pipensx::bg::JobPath);
+        else if (now_ms() - lastQueuePoll >= 5000) {
+            lastQueuePoll = now_ms();
+            processQueue();
+        }
         svcSleepThread(1000000000ULL);
     }
 }
