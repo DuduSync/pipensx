@@ -1,5 +1,6 @@
 #include "download.hpp"
 #include "curl_init.hpp"
+#include "remote_archive.hpp"
 #include "app/curl_https.hpp"
 #include "paths.hpp"
 
@@ -157,7 +158,140 @@ uint64_t fileSize(const std::string& path) {
     return size > 0 ? static_cast<uint64_t>(size) : 0;
 }
 
+struct RangeContext {
+    const std::function<bool(const uint8_t*, size_t)>* sink = nullptr;
+    const std::function<bool()>* cancelled = nullptr;
+    std::string error;
+    long httpCode = 0;
+    uint64_t total = 0;
+    bool ranged = false;
+};
+
+size_t rangeHeaderCallback(char* data, size_t size, size_t count,
+                           void* userdata) {
+    auto& ctx = *static_cast<RangeContext*>(userdata);
+    const size_t length = size * count;
+    std::string line(data, length);
+    if (line.compare(0, 5, "HTTP/") == 0) {
+        const size_t space = line.find(' ');
+        if (space != std::string::npos)
+            ctx.httpCode = std::strtol(line.c_str() + space + 1, nullptr, 10);
+        return length;
+    }
+    std::string lower;
+    lower.reserve(line.size());
+    for (unsigned char c : line)
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    const std::string key = "content-range:";
+    if (lower.compare(0, key.size(), key) == 0) {
+        const size_t slash = line.find('/');
+        if (slash != std::string::npos)
+            ctx.total = std::strtoull(line.c_str() + slash + 1, nullptr, 10);
+    }
+    return length;
+}
+
+size_t rangeWriteCallback(char* data, size_t size, size_t count,
+                          void* userdata) {
+    auto& ctx = *static_cast<RangeContext*>(userdata);
+    const size_t length = size * count;
+    if (ctx.cancelled && (*ctx.cancelled)())
+        return 0;
+    if (ctx.ranged && ctx.httpCode == 200) {
+        ctx.error = kDebridRangeNotSupported;
+        return 0;
+    }
+    if (!ctx.sink ||
+        !(*ctx.sink)(reinterpret_cast<const uint8_t*>(data), length))
+        return 0;
+    return length;
+}
 } // namespace
+
+bool fetchRange(const std::string& url, uint64_t offset, uint64_t endExclusive,
+                const std::function<bool(const uint8_t*, size_t)>& sink,
+                const std::function<bool()>& cancelled, std::string& error,
+                uint64_t* totalOut) {
+    if (!ensureCurlInitialized()) {
+        error = "curl_global_init failed; network is unavailable.";
+        return false;
+    }
+    if (endExclusive != 0 && offset >= endExclusive) {
+        error = "Invalid HTTP Range.";
+        return false;
+    }
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        error = "curl_easy_init failed.";
+        return false;
+    }
+
+    RangeContext ctx;
+    ctx.sink = &sink;
+    ctx.cancelled = &cancelled;
+    ctx.ranged = endExclusive != 0;
+
+    char curlError[CURL_ERROR_SIZE];
+    curlError[0] = '\0';
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 300L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "pipensx-bg/0.1");
+    pipensx::curlPinScheme(curl, url);
+    pipensx::curlTuneDownloadSocket(curl, nullptr);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlError);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, rangeHeaderCallback);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, rangeWriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+
+    std::string range;
+    if (endExclusive != 0) {
+        range = std::to_string(offset) + "-" +
+                std::to_string(endExclusive - 1);
+        curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
+    } else if (offset > 0) {
+        curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE,
+                         static_cast<curl_off_t>(offset));
+    }
+
+    {
+        std::ifstream ca(CaBundlePath, std::ios::binary);
+        if (ca)
+            curl_easy_setopt(curl, CURLOPT_CAINFO, CaBundlePath);
+    }
+
+    const CURLcode result = curl_easy_perform(curl);
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    curl_easy_cleanup(curl);
+    if (totalOut)
+        *totalOut = ctx.total;
+
+    if (!ctx.error.empty()) {
+        error = ctx.error;
+        return false;
+    }
+    if (result != CURLE_OK) {
+        error = curlError[0] ? std::string(curlError)
+                             : std::string(curl_easy_strerror(result));
+        if (httpCode)
+            error += " (HTTP " + std::to_string(httpCode) + ")";
+        return false;
+    }
+    if (ctx.ranged && httpCode != 206) {
+        error = httpCode == 200
+                    ? kDebridRangeNotSupported
+                    : "HTTP Range returned status " + std::to_string(httpCode);
+        return false;
+    }
+    return true;
+}
 
 bool downloadToFile(const Job& job, const std::string& destination,
                     Status& status, std::string& error) {
@@ -241,7 +375,21 @@ bool downloadToFile(const Job& job, const std::string& destination,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     curl_off_t contentLength = -1;
     curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &contentLength);
+    long newConnections = 0;
+    double totalSeconds = 0.0;
+    curl_easy_getinfo(curl, CURLINFO_NUM_CONNECTS, &newConnections);
+    curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &totalSeconds);
     curl_easy_cleanup(curl);
+
+    if (newConnections > 0) {
+        log_msg("[download] socket rx requested=%d actual=%d errno=%d "
+                "connects=%ld time=%.1fs avg=%llu B/s\n",
+                tuning.requestedBytes, tuning.actualBytes, tuning.lastError,
+                newConnections, totalSeconds,
+                static_cast<unsigned long long>(
+                    totalSeconds > 0 ? ctx.written / totalSeconds : 0));
+        log_flush();
+    }
 
     const uint64_t downloaded = ctx.startOffset + ctx.written;
     bool ok = result == CURLE_OK;

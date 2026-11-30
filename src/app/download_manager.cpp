@@ -2013,21 +2013,32 @@ void DownloadManager::setExternalControl(bool enabled) {
     if (externalControl_.exchange(enabled, std::memory_order_relaxed) == enabled)
         return;
     std::unique_lock<std::mutex> lock(mutex_);
-    if (enabled) {
-        // The daemon owns the queue now. Drop the app's own claimable tasks
-        // back to Queued; applyExternalState() paints the daemon's progress.
+    bool changed = false;
+    if (!enabled) {
+        // The daemon stopped (or was stopped). Any Real-Debrid row it painted
+        // as active must become claimable again; otherwise the UI keeps
+        // showing a download that no process is running.
         for (auto& task : tasks_) {
-            if (task.status == DownloadStatus::Queued ||
-                task.status == DownloadStatus::Fetching ||
-                task.status == DownloadStatus::Downloading ||
-                task.status == DownloadStatus::Verifying ||
-                task.status == DownloadStatus::Installing ||
-                task.status == DownloadStatus::Committing) {
-                task.status = DownloadStatus::Paused;
-                task.speedBytesPerSecond = 0;
+            if (task.debridId.empty() ||
+                task.debridProvider != DebridProviderKind::RealDebrid)
+                continue;
+            switch (task.status) {
+                case DownloadStatus::Fetching:
+                case DownloadStatus::Downloading:
+                case DownloadStatus::Verifying:
+                case DownloadStatus::Installing:
+                case DownloadStatus::Committing:
+                    task.status = DownloadStatus::Queued;
+                    task.speedBytesPerSecond = 0;
+                    changed = true;
+                    break;
+                default:
+                    break;
             }
         }
     }
+    if (changed)
+        requestStateSaveLocked();
     condition_.notify_all();
 }
 
@@ -2050,16 +2061,29 @@ void DownloadManager::applyExternalState(
         return DownloadStatus::Downloading;
     };
     std::unique_lock<std::mutex> lock(mutex_);
+    bool changed = false;
     for (auto& task : tasks_) {
-        if (done.count(task.id)) {
-            task.status = DownloadStatus::Installed;
-            task.completedBytes = task.totalBytes;
-            task.speedBytesPerSecond = 0;
-            task.error.clear();
+        // The daemon only speaks for Real-Debrid queue rows. A torrent, a
+        // TorBox transfer, a completed download-only row or a paused row is
+        // the app's business and must survive the merge untouched.
+        if (task.debridProvider != DebridProviderKind::RealDebrid ||
+            task.debridId.empty())
+            continue;
+        if (done.count(task.id + "|" + task.debridId)) {
+            if (task.status != DownloadStatus::Installed) {
+                task.status = DownloadStatus::Installed;
+                task.completedBytes = task.totalBytes;
+                task.speedBytesPerSecond = 0;
+                task.error.clear();
+                changed = true;
+            }
             continue;
         }
         if (!activeTaskId.empty() && task.id == activeTaskId) {
-            task.status = mapStatus(state);
+            const DownloadStatus next = mapStatus(state);
+            if (task.status != next)
+                changed = true;
+            task.status = next;
             task.completedBytes = downloaded;
             task.totalBytes = total;
             task.speedBytesPerSecond = speed;
@@ -2067,14 +2091,20 @@ void DownloadManager::applyExternalState(
             task.currentPackage = file;
             continue;
         }
-        if (task.status != DownloadStatus::Installed) {
+        if (task.status == DownloadStatus::Paused ||
+            task.status == DownloadStatus::Error ||
+            task.status == DownloadStatus::Completed ||
+            task.status == DownloadStatus::Installed ||
+            task.status == DownloadStatus::Removing)
+            continue;
+        if (task.status != DownloadStatus::Queued) {
             task.status = DownloadStatus::Queued;
-            task.completedBytes = 0;
-            task.speedBytesPerSecond = 0;
-            task.error.clear();
-            task.currentPackage.clear();
+            changed = true;
         }
+        task.speedBytesPerSecond = 0;
     }
+    if (changed)
+        requestStateSaveLocked();
     condition_.notify_all();
 }
 

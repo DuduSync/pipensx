@@ -308,6 +308,7 @@ set(PIPENSX_BG_SOURCES
     src/bg/rd.cpp
     src/bg/curl_init.cpp
     src/bg/pipe_queue.cpp
+    src/bg/remote_archive.cpp
     src/install/install_backend_switch.cpp
     src/install/package_stream.cpp
     src/core/util.c

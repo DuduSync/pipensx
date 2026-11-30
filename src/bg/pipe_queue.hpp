@@ -15,6 +15,7 @@ struct PipeTask {
     std::string status;
     std::string provider;
     std::string source;
+    std::string mode;
 };
 
 // Reads the app queue and returns the RD tasks that still need work.

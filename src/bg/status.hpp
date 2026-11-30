@@ -23,7 +23,8 @@ struct Status {
 void writeStatus(const Status& status);
 
 // Tiny liveness file the app reads to know the daemon is running and owns
-// the queue. Called by writeStatus and by the idle loop.
+// the queue. Written by a dedicated heartbeat thread so an NCM commit or a
+// stuck HTTP call cannot make the app think the daemon died.
 void writeHeartbeat();
 
 } // namespace pipensx::bg

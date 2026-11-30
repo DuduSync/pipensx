@@ -1,7 +1,9 @@
 #include <switch.h>
 #include <switch-ipcext.h>
 
+#include <algorithm>
 #include <csignal>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -10,6 +12,7 @@
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <utility>
 
 #include "download.hpp"
 #include "install.hpp"
@@ -18,6 +21,7 @@
 #include "paths.hpp"
 #include "pipe_queue.hpp"
 #include "rd.hpp"
+#include "remote_archive.hpp"
 #include "status.hpp"
 
 extern "C" {
@@ -25,7 +29,9 @@ extern "C" {
 }
 
 u32 __nx_applet_type = AppletType_None;
-u32 __nx_fs_num_sessions = 1;
+// The status writer, the heartbeat thread and the log all touch the SD from
+// different threads; one fs session serialises (and can deadlock) them.
+u32 __nx_fs_num_sessions = 4;
 u32 __nx_time_service_type = TimeServiceType_System;
 
 extern char* fake_heap_start;
@@ -119,19 +125,24 @@ void submitNifmRequest() {
 }
 
 bool ensureInstallerServices() {
-    if (g_installerServicesReady) {
-        return R_SUCCEEDED(g_rcNcm) && R_SUCCEEDED(g_rcNs) &&
-               R_SUCCEEDED(g_rcEs);
+    // A transient failure (e.g. the first job starts while `am` is still
+    // settling) must not disable installing for the rest of the daemon's
+    // life: retry only the service that failed, never re-init a good one.
+    if (R_FAILED(g_rcNcm))
+        g_rcNcm = ncmInitialize();
+    if (R_FAILED(g_rcNs))
+        g_rcNs = nsInitialize();
+    if (R_FAILED(g_rcEs))
+        g_rcEs = esInitialize();
+    const bool ready = R_SUCCEEDED(g_rcNcm) && R_SUCCEEDED(g_rcNs) &&
+                       R_SUCCEEDED(g_rcEs);
+    if (g_installerServicesReady != ready) {
+        g_installerServicesReady = ready;
+        log_msg("[bg] installer services ncm=0x%x ns=0x%x es=0x%x ready=%d\n",
+                g_rcNcm, g_rcNs, g_rcEs, ready ? 1 : 0);
+        log_flush();
     }
-    g_rcNcm = ncmInitialize();
-    g_rcNs = nsInitialize();
-    g_rcEs = esInitialize();
-    g_installerServicesReady = true;
-    log_msg("[bg] installer services ncm=0x%x ns=0x%x es=0x%x\n",
-            g_rcNcm, g_rcNs, g_rcEs);
-    log_flush();
-    return R_SUCCEEDED(g_rcNcm) && R_SUCCEEDED(g_rcNs) &&
-           R_SUCCEEDED(g_rcEs);
+    return ready;
 }
 
 void failJob(const std::string& name, const std::string& error,
@@ -146,33 +157,10 @@ void failJob(const std::string& name, const std::string& error,
     log_flush();
 }
 
-bool downloadAndInstallOne(const pipensx::bg::Job& job,
-                           pipensx::bg::Status& status,
-                           std::string& error) {
+bool installDownloadedOne(const pipensx::bg::Job& job,
+                          const std::string& destination,
+                          pipensx::bg::Status& status, std::string& error) {
     using namespace pipensx::bg;
-    status.file = job.name;
-    status.state = "downloading";
-    status.error.clear();
-    status.downloaded = 0;
-    status.total = 0;
-    status.speedBytesPerSecond = 0;
-    writeStatus(status);
-
-    const std::string destination = std::string(DownloadsDir) + "/" + job.name;
-    const bool partial = fileExists(destination + ".part");
-    const u64 existing = fileSize(destination);
-
-    if (existing > 0 && !partial) {
-        log_msg("[bg] reusing complete download '%s' bytes=%llu\n",
-                job.name.c_str(), static_cast<unsigned long long>(existing));
-        status.state = "downloaded";
-        status.downloaded = existing;
-        status.total = existing;
-        writeStatus(status);
-    } else if (!downloadToFile(job, destination, status, error)) {
-        return false;
-    }
-
     if (!ensureInstallerServices()) {
         error = "Installer services failed (ncm/ns/es); see daemon.log.";
         return false;
@@ -188,6 +176,165 @@ bool downloadAndInstallOne(const pipensx::bg::Job& job,
     writeUltrahandNotification(job.name + " instalado");
     log_msg("[bg] job installed '%s'\n", job.name.c_str());
     log_flush();
+    return true;
+}
+
+bool downloadAndInstallOne(const pipensx::bg::Job& job,
+                           pipensx::bg::Status& status,
+                           std::string& error) {
+    using namespace pipensx::bg;
+    status.file = job.name;
+    status.state = "downloading";
+    status.error.clear();
+    status.downloaded = 0;
+    status.total = 0;
+    status.speedBytesPerSecond = 0;
+    writeStatus(status);
+
+    const std::string destination =
+        std::string(DownloadsDir) + "/" + sanitizeName(job.name);
+    const bool partial = fileExists(destination + ".part");
+    const u64 existing = fileSize(destination);
+
+    if (existing > 0 && !partial) {
+        log_msg("[bg] reusing complete download '%s' bytes=%llu\n",
+                job.name.c_str(), static_cast<unsigned long long>(existing));
+        status.state = "downloaded";
+        status.downloaded = existing;
+        status.total = existing;
+        writeStatus(status);
+    } else if (!downloadToFile(job, destination, status, error)) {
+        return false;
+    }
+
+    return installDownloadedOne(job, destination, status, error);
+}
+
+bool looksLikeArchive(const uint8_t* head, size_t bytes) {
+    if (bytes >= 7 && std::memcmp(head, "Rar!\x1a\x07\x00", 7) == 0)
+        return true;
+    if (bytes >= 4 && head[0] == 'P' && head[1] == 'K' &&
+        (head[2] == 3 || head[2] == 5) && (head[3] == 4 || head[3] == 6))
+        return true;
+    return false;
+}
+
+// Real-Debrid presents a multi-file game as one stored RAR/ZIP. Downloading
+// the container and handing it to NCM installs nothing; read the archive
+// directory over HTTP ranges, pull each .nsp/.nsz member, install it, and
+// delete it before the next one so the SD never holds the whole game twice.
+bool processArchiveLink(const pipensx::bg::Job& job, const std::string& url,
+                        uint64_t archiveBytes, pipensx::bg::Status& status,
+                        std::string& error) {
+    using namespace pipensx::bg;
+    auto neverStop = [] { return false; };
+    RangeFetcher fetcher = [](const std::string& target, uint64_t offset,
+                              uint64_t end,
+                              const std::function<bool(const uint8_t*, size_t)>&
+                                  sink,
+                              const std::function<bool()>& cancelled,
+                              std::string& fetchError) {
+        return fetchRange(target, offset, end, sink, cancelled, fetchError);
+    };
+    RemoteArchive archive(url, archiveBytes, std::move(fetcher));
+    if (!archive.open(neverStop, error)) {
+        error = "Grouped archive: " + error;
+        return false;
+    }
+    log_msg("[bg] archive %s members=%zu bytes=%llu\n", archive.format(),
+            archive.entries().size(),
+            static_cast<unsigned long long>(archiveBytes));
+    log_flush();
+
+    size_t installed = 0;
+    for (size_t i = 0; i < archive.entries().size(); ++i) {
+        const RemoteArchive::Entry& entry = archive.entries()[i];
+        const std::string name = sanitizeName(entry.path);
+        if (!isPackageName(name)) {
+            log_msg("[bg] archive skip '%s'\n", entry.path.c_str());
+            continue;
+        }
+        if (!archive.prepare(i, neverStop, error)) {
+            error = "Grouped archive member: " + error;
+            return false;
+        }
+
+        const std::string destination = std::string(DownloadsDir) + "/" + name;
+        const std::string partPath = destination + ".part";
+        std::FILE* file = std::fopen(partPath.c_str(), "wb");
+        if (!file) {
+            error = "Unable to create " + partPath + ".";
+            return false;
+        }
+        status.state = "downloading";
+        status.file = entry.path;
+        status.error.clear();
+        status.downloaded = 0;
+        status.total = entry.bytes;
+        status.speedBytesPerSecond = 0;
+        writeStatus(status);
+        log_msg("[bg] archive member %zu '%s' bytes=%llu\n", i + 1,
+                entry.path.c_str(), static_cast<unsigned long long>(entry.bytes));
+        log_flush();
+
+        uint64_t written = 0;
+        uint64_t lastStatusMs = 0;
+        uint64_t lastSpeedMs = now_ms();
+        uint64_t lastSpeedBytes = 0;
+        const bool readOk = archive.read(
+            i, 0, 0,
+            [&](const uint8_t* data, size_t size) {
+                if (std::fwrite(data, 1, size, file) != size) {
+                    if (error.empty())
+                        error = "Unable to write the archive member.";
+                    return false;
+                }
+                written += size;
+                const uint64_t now = now_ms();
+                if (now - lastStatusMs >= 1000) {
+                    lastStatusMs = now;
+                    status.downloaded = written;
+                    if (now > lastSpeedMs)
+                        status.speedBytesPerSecond =
+                            (written - lastSpeedBytes) * 1000ULL /
+                            (now - lastSpeedMs);
+                    lastSpeedMs = now;
+                    lastSpeedBytes = written;
+                    writeStatus(status);
+                }
+                return true;
+            },
+            neverStop, error);
+        std::fflush(file);
+        fsync(fileno(file));
+        std::fclose(file);
+        if (!readOk || written != entry.bytes) {
+            std::remove(partPath.c_str());
+            if (error.empty())
+                error = "Unable to read the complete archive member.";
+            return false;
+        }
+        std::remove(destination.c_str());
+        if (std::rename(partPath.c_str(), destination.c_str()) != 0) {
+            std::remove(partPath.c_str());
+            error = "Unable to finalize " + destination + ".";
+            return false;
+        }
+
+        Job member = job;
+        member.rdId.clear();
+        member.name = name;
+        if (!installDownloadedOne(member, destination, status, error)) {
+            std::remove(destination.c_str());
+            std::remove((destination + ".part").c_str());
+            return false;
+        }
+        ++installed;
+    }
+    if (installed == 0) {
+        error = "The grouped archive has no .nsp/.nsz members.";
+        return false;
+    }
     return true;
 }
 
@@ -258,6 +405,8 @@ bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
     log_msg("[bg] RD links=%zu\n", info.links.size());
     log_flush();
 
+    size_t installable = 0;
+    auto neverStop = [] { return false; };
     for (size_t i = 0; i < info.links.size(); ++i) {
         std::string download;
         std::string filename;
@@ -269,11 +418,69 @@ bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
         Job fileJob = job;
         fileJob.rdId.clear();
         fileJob.url = download;
-        if (!filename.empty()) {
-            const std::string candidate = sanitizeName(filename);
-            if (isPackageName(candidate))
-                fileJob.name = candidate;
+
+        const std::string candidate =
+            filename.empty() ? std::string() : sanitizeName(filename);
+        const bool direct = !candidate.empty() && isPackageName(candidate);
+        if (direct) {
+            fileJob.name = candidate;
+        } else {
+            // A multi-file game is usually one stored RAR/ZIP. Read the
+            // archive directory over ranges instead of downloading a
+            // container NCM can never install.
+            uint8_t head[8] = {};
+            size_t headBytes = 0;
+            uint64_t archiveBytes = 0;
+            const bool probed = fetchRange(
+                download, 0, sizeof(head),
+                [&](const uint8_t* data, size_t size) {
+                    if (headBytes < sizeof(head)) {
+                        const size_t take =
+                            std::min(size, sizeof(head) - headBytes);
+                        std::memcpy(head + headBytes, data, take);
+                        headBytes += take;
+                    }
+                    return true;
+                },
+                neverStop, error, &archiveBytes);
+            if (!probed) {
+                if (error == kDebridRangeNotSupported && candidate.empty()) {
+                    // Range-less direct file; fall back to a plain download.
+                    fileJob.name = job.name;
+                } else if (error == kDebridRangeNotSupported) {
+                    error = "The CDN ignored HTTP Range; grouped archive "
+                            "cannot be streamed.";
+                    failJob(job.name, error, status);
+                    return false;
+                } else {
+                    error = "Unable to inspect the Real-Debrid link: " + error;
+                    failJob(job.name, error, status);
+                    return false;
+                }
+            } else if (looksLikeArchive(head, headBytes)) {
+                ++installable;
+                log_msg("[bg] RD archive %zu/%zu '%s' bytes=%llu\n", i + 1,
+                        info.links.size(), candidate.c_str(),
+                        static_cast<unsigned long long>(archiveBytes));
+                log_flush();
+                if (!processArchiveLink(fileJob, download, archiveBytes, status,
+                                        error)) {
+                    failJob(job.name, error, status);
+                    return false;
+                }
+                continue;
+            } else if (!candidate.empty()) {
+                // A sidecar (.nfo, .txt, .srt) is not installable and would
+                // fail the whole task inside NCM.
+                log_msg("[bg] skipping non-package '%s'\n", filename.c_str());
+                log_flush();
+                continue;
+            } else {
+                fileJob.name = job.name;
+            }
         }
+
+        ++installable;
         log_msg("[bg] RD file %zu/%zu '%s'\n", i + 1, info.links.size(),
                 fileJob.name.c_str());
         log_flush();
@@ -281,6 +488,11 @@ bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
             failJob(fileJob.name, error, status);
             return false;
         }
+    }
+    if (installable == 0) {
+        error = "The Real-Debrid transfer has no .nsp/.nsz package to install.";
+        failJob(job.name, error, status);
+        return false;
     }
 
     status.state = "installed";
@@ -296,21 +508,53 @@ bool processRdTransfer(pipensx::bg::Job job, pipensx::bg::Status& status) {
 
 std::set<std::string> readDoneSet() {
     std::set<std::string> done;
-    std::ifstream input(pipensx::bg::BgDonePath);
-    std::string line;
-    while (std::getline(input, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
-            line.pop_back();
-        if (!line.empty())
+    bool migrated = false;
+    {
+        std::ifstream input(pipensx::bg::BgDonePath);
+        std::string line;
+        while (std::getline(input, line)) {
+            while (!line.empty() &&
+                   (line.back() == '\r' || line.back() == '\n'))
+                line.pop_back();
+            if (line.empty())
+                continue;
+            if (line.find('|') == std::string::npos) {
+                // Pre-1a1a79c entries only carried the infohash. Give them an
+                // empty generation so re-adding the same game with a new
+                // Real-Debrid transfer is not treated as already installed.
+                line += "|";
+                migrated = true;
+            }
             done.insert(line);
+        }
+    }
+    if (migrated) {
+        const std::string temporary =
+            std::string(pipensx::bg::BgDonePath) + ".tmp";
+        {
+            std::ofstream out(temporary, std::ios::trunc);
+            if (out)
+                for (const std::string& line : done)
+                    out << line << "\n";
+        }
+        std::remove(pipensx::bg::BgDonePath);
+        std::rename(temporary.c_str(), pipensx::bg::BgDonePath);
     }
     return done;
 }
 
-void appendDone(const std::string& taskId) {
+void appendDone(const std::string& taskId, const std::string& rdId) {
     std::ofstream out(pipensx::bg::BgDonePath, std::ios::app);
     if (out)
-        out << taskId << "\n";
+        out << taskId << "|" << rdId << "\n";
+}
+
+// A done entry is "id|debrid-id". readDoneSet() migrates legacy id-only
+// lines to "id|", so a re-added game with a new Real-Debrid transfer id is a
+// new job instead of being skipped forever.
+bool isDone(const std::set<std::string>& done, const std::string& taskId,
+            const std::string& rdId) {
+    return done.count(taskId + "|" + rdId) != 0;
 }
 
 bool processQueue() {
@@ -328,7 +572,8 @@ bool processQueue() {
         }
         const PipeTask* next = nullptr;
         for (const auto& task : tasks) {
-            if (done.count(task.id) || g_failedTasks.count(task.id))
+            if (isDone(done, task.id, task.debridId) ||
+                g_failedTasks.count(task.id))
                 continue;
             next = &task;
             break;
@@ -338,7 +583,8 @@ bool processQueue() {
 
         Job job;
         job.rdId = next->debridId;
-        job.name = next->name.empty() ? "rd-package" : next->name;
+        job.name = sanitizeName(next->name.empty() ? "rd-package" : next->name);
+        job.id = "bg-" + sanitizeName(next->id);
         job.taskId = next->id;
         job.storage = "sd";
         job.keep = false;
@@ -353,8 +599,8 @@ bool processQueue() {
         log_flush();
 
         if (processRdTransfer(job, status)) {
-            done.insert(job.taskId);
-            appendDone(job.taskId);
+            done.insert(job.taskId + "|" + job.rdId);
+            appendDone(job.taskId, job.rdId);
         } else {
             // Keep a failed task out of the 5 s queue poll. A daemon restart
             // clears the session set and retries it; the app row keeps the
@@ -363,6 +609,40 @@ bool processQueue() {
         }
     }
     return true;
+}
+
+void processQueueSafely() {
+    try {
+        processQueue();
+    } catch (const std::exception& exception) {
+        const std::string message = exception.what();
+        log_msg("[bg] queue exception: %s\n", message.c_str());
+        log_flush();
+        pipensx::bg::Status status;
+        status.state = "error";
+        status.error = message;
+        pipensx::bg::writeStatus(status);
+    } catch (...) {
+        log_msg("[bg] queue exception: unknown\n");
+        log_flush();
+        pipensx::bg::Status status;
+        status.state = "error";
+        status.error = "Unknown queue failure.";
+        pipensx::bg::writeStatus(status);
+    }
+}
+
+// The heartbeat must keep ticking while the main thread sits inside an RD API
+// call, a stalled read or an NCM commit. If it stops, the app decides the
+// daemon is gone, takes the queue back and can start the same task again.
+Thread g_heartbeatThread;
+alignas(0x1000) u8 g_heartbeatStack[0x4000];
+
+void heartbeatMain(void*) {
+    for (;;) {
+        pipensx::bg::writeHeartbeat();
+        svcSleepThread(2000000000ULL);
+    }
 }
 
 bool processJob(const pipensx::bg::Job& jobOriginal) {
@@ -481,7 +761,11 @@ extern "C" void __libnx_initheap(void) {
 extern "C" void __appInit(void) {
     static const SocketInitConfig socketConfig = {
         .tcp_tx_buf_size = 0x4000,
-        .tcp_rx_buf_size = 0x8000,
+        // Match the app's proven profile: a 32 KiB initial receive window
+        // caps a single HTTPS stream at ~RTT-bound dial-up speeds on Wi-Fi
+        // (measured ~128 KiB/s at ~200 ms RTT). 256 KiB opens the window
+        // immediately; the bsd service can still grow it to 1 MiB.
+        .tcp_rx_buf_size = 0x40000,
         .tcp_tx_buf_max_size = 0x20000,
         .tcp_rx_buf_max_size = 0x100000,
         .udp_tx_buf_size = 0x2400,
@@ -573,16 +857,22 @@ int main(int, char**) {
     pipensx::bg::Status idle;
     pipensx::bg::writeStatus(idle);
 
+    if (R_SUCCEEDED(threadCreate(&g_heartbeatThread, heartbeatMain, nullptr,
+                                 g_heartbeatStack, sizeof(g_heartbeatStack),
+                                 0x2C, -2)))
+        threadStart(&g_heartbeatThread);
+    else
+        log_msg("[bg] heartbeat thread failed to start\n");
+
     uint64_t lastQueuePoll = 0;
     for (;;) {
-        pipensx::bg::writeHeartbeat();
         if (fileExists(pipensx::bg::HandoffPath))
             handleJobSafely(pipensx::bg::HandoffPath);
         else if (fileExists(pipensx::bg::JobPath))
             handleJobSafely(pipensx::bg::JobPath);
         else if (now_ms() - lastQueuePoll >= 5000) {
             lastQueuePoll = now_ms();
-            processQueue();
+            processQueueSafely();
         }
         svcSleepThread(1000000000ULL);
     }

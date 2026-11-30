@@ -68,11 +68,21 @@ bool readPipeQueue(const std::string& path, std::vector<PipeTask>& tasks,
         task.status = fieldString(item, "status");
         task.provider = fieldString(item, "provider");
         task.source = fieldString(item, "source");
+        task.mode = fieldString(item, "mode");
         if (task.id.empty() || task.debridId.empty())
             continue;
         if (task.provider != "realdebrid")
             continue;
-        if (task.status == "installed" || task.status == "removing")
+        // Only tasks the user left queued belong to the daemon. A paused row
+        // must stay paused, an error row waits for an explicit retry, and a
+        // completed download-only row must not be installed behind the user's
+        // back.
+        if (task.status != "queued" && task.status != "downloading" &&
+            task.status != "fetching" && task.status != "checking" &&
+            task.status != "verifying" && task.status != "installing" &&
+            task.status != "committing")
+            continue;
+        if (!task.mode.empty() && task.mode != "install")
             continue;
         tasks.push_back(std::move(task));
     }

@@ -111,6 +111,7 @@ namespace {
 // daemon owns the queue and this app must not start the same downloads.
 struct BgExternalState {
     bool active = false;
+    bool statusValid = false;
     std::string taskId;
     std::string state;
     std::string file;
@@ -123,51 +124,63 @@ struct BgExternalState {
 
 bool readBgExternal(BgExternalState& out) {
     out = {};
-    std::ifstream heartbeat("sdmc:/switch/pipensx-bg/bg-heartbeat.txt");
-    if (!heartbeat)
-        return false;
-    uint64_t updated = 0;
-    std::string line;
-    while (std::getline(heartbeat, line)) {
-        const size_t equals = line.find('=');
-        if (equals == std::string::npos)
-            continue;
-        if (line.compare(0, equals, "updated") == 0)
-            updated = std::strtoull(line.c_str() + equals + 1, nullptr, 10);
+    bool fresh = false;
+    {
+        std::ifstream heartbeat("sdmc:/switch/pipensx-bg/bg-heartbeat.txt");
+        uint64_t updated = 0;
+        std::string line;
+        while (heartbeat && std::getline(heartbeat, line)) {
+            const size_t equals = line.find('=');
+            if (equals == std::string::npos)
+                continue;
+            if (line.compare(0, equals, "updated") == 0)
+                updated = std::strtoull(line.c_str() + equals + 1, nullptr, 10);
+        }
+        const uint64_t now = now_ms();
+        fresh = updated != 0 && now >= updated && now - updated <= 30000;
     }
-    const uint64_t now = now_ms();
-    if (updated == 0 || now < updated || now - updated > 30000)
-        return false;
-    out.active = true;
+    out.active = fresh;
 
-    std::ifstream status("sdmc:/switch/pipensx-bg/status.txt");
-    while (std::getline(status, line)) {
-        const size_t equals = line.find('=');
-        if (equals == std::string::npos)
-            continue;
-        const std::string key = line.substr(0, equals);
-        const std::string value = line.substr(equals + 1);
-        if (key == "task")
-            out.taskId = value;
-        else if (key == "state")
-            out.state = value;
-        else if (key == "file")
-            out.file = value;
-        else if (key == "error")
-            out.error = value;
-        else if (key == "downloaded")
-            out.downloaded = std::strtoull(value.c_str(), nullptr, 10);
-        else if (key == "total")
-            out.total = std::strtoull(value.c_str(), nullptr, 10);
-        else if (key == "speed_bps")
-            out.speed = std::strtoull(value.c_str(), nullptr, 10);
+    if (fresh) {
+        std::ifstream status("sdmc:/switch/pipensx-bg/status.txt");
+        std::string line;
+        while (std::getline(status, line)) {
+            const size_t equals = line.find('=');
+            if (equals == std::string::npos)
+                continue;
+            const std::string key = line.substr(0, equals);
+            const std::string value = line.substr(equals + 1);
+            if (key == "task") {
+                out.taskId = value;
+                out.statusValid = true;
+            } else if (key == "state") {
+                out.state = value;
+                out.statusValid = true;
+            } else if (key == "file")
+                out.file = value;
+            else if (key == "error")
+                out.error = value;
+            else if (key == "downloaded")
+                out.downloaded = std::strtoull(value.c_str(), nullptr, 10);
+            else if (key == "total")
+                out.total = std::strtoull(value.c_str(), nullptr, 10);
+            else if (key == "speed_bps")
+                out.speed = std::strtoull(value.c_str(), nullptr, 10);
+        }
     }
+
+    // The install ledger is durable even when the daemon is off: on the next
+    // boot the app must not queue an installed game again just because there
+    // is no fresh heartbeat.
     std::ifstream done("sdmc:/switch/pipensx-bg/bg-done.txt");
+    std::string line;
     while (std::getline(done, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+            line.pop_back();
         if (!line.empty())
             out.done.insert(line);
     }
-    return true;
+    return fresh;
 }
 
 
@@ -2185,17 +2198,29 @@ int main(int argc, char** argv) {
             }
             {
                 static uint64_t lastBgSync = 0;
+                static int bgMisses = 0;
                 const uint64_t bgNow = now_ms();
                 if (bgNow - lastBgSync >= 1000) {
                     lastBgSync = bgNow;
                     BgExternalState bg;
                     if (readBgExternal(bg)) {
+                        bgMisses = 0;
                         manager.setExternalControl(true);
-                        manager.applyExternalState(
-                            bg.taskId, bg.state, bg.downloaded, bg.total,
-                            bg.speed, bg.file, bg.error, bg.done);
-                    } else {
+                        // A status.txt read can land in the daemon's
+                        // remove+rename gap. Keep the last painted rows
+                        // instead of requeueing the active task for one tick.
+                        if (bg.statusValid) {
+                            manager.applyExternalState(
+                                bg.taskId, bg.state, bg.downloaded, bg.total,
+                                bg.speed, bg.file, bg.error, bg.done);
+                        }
+                    } else if (++bgMisses >= 5) {
+                        // Five consecutive misses (5 s) mean the sysmodule is
+                        // really gone, not a single rename gap.
+                        bgMisses = 0;
                         manager.setExternalControl(false);
+                        manager.applyExternalState(
+                            "", "", 0, 0, 0, "", "", bg.done);
                     }
                 }
             }
@@ -2250,8 +2275,8 @@ int main(int argc, char** argv) {
         updater.shutdown();
         // Ask the daemon to take the whole RD queue. It reads
         // queue.bencode and processes every pending task sequentially.
+        bool handoffAnyRd = false;
         {
-            bool anyRd = false;
             const auto handoffTasks = manager.snapshot();
             for (const auto& task : handoffTasks) {
                 if (task.source != pipensx::TaskSource::Debrid ||
@@ -2262,22 +2287,25 @@ int main(int argc, char** argv) {
                     task.status == pipensx::DownloadStatus::Error ||
                     task.status == pipensx::DownloadStatus::Removing)
                     continue;
-                anyRd = true;
+                handoffAnyRd = true;
                 break;
-            }
-            if (anyRd) {
-                std::ofstream handoff("sdmc:/switch/pipensx-bg/handoff.txt",
-                                      std::ios::trunc);
-                if (handoff) {
-                    handoff << "queue=1\n";
-                    log_msg("[handoff] queue requested\n");
-                    log_flush();
-                } else {
-                    diagnostic_error("handoff", "write", "error=open failed");
-                }
             }
         }
         manager.shutdown();
+        // Write the handoff only after the app's runners have fully stopped
+        // and the queue has been persisted; otherwise the daemon can start
+        // the same task while the app is still committing it.
+        if (handoffAnyRd) {
+            std::ofstream handoff("sdmc:/switch/pipensx-bg/handoff.txt",
+                                  std::ios::trunc);
+            if (handoff) {
+                handoff << "queue=1\n";
+                log_msg("[handoff] queue requested\n");
+                log_flush();
+            } else {
+                diagnostic_error("handoff", "write", "error=open failed");
+            }
+        }
         if (!dht_engine_shutdown())
             diagnostic_error("dht", "shutdown", "sessions remain after manager stop");
         if (saverInputBlocked) brls::Application::unblockInputs();
