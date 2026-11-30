@@ -23,16 +23,11 @@ std::string oneLine(std::string value) {
 } // namespace
 
 void writeHeartbeat() {
-    const std::string temporary = std::string(BgHeartbeatPath) + ".tmp";
-    {
-        std::ofstream out(temporary, std::ios::trunc);
-        if (!out)
-            return;
-        out << "active=1\n";
-        out << "updated=" << now_ms() << "\n";
-    }
-    std::remove(BgHeartbeatPath);
-    std::rename(temporary.c_str(), BgHeartbeatPath);
+    std::ofstream out(BgHeartbeatPath, std::ios::trunc);
+    if (!out)
+        return;
+    out << "active=1\n";
+    out << "updated=" << now_ms() << "\n";
 }
 
 void writeStatus(const Status& status) {
@@ -51,6 +46,7 @@ void writeStatus(const Status& status) {
     }
     std::remove(StatusPath);
     std::rename(temporary.c_str(), StatusPath);
+    writeHeartbeat();
 }
 
 } // namespace pipensx::bg

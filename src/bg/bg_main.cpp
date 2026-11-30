@@ -30,10 +30,10 @@ extern "C" {
 }
 
 u32 __nx_applet_type = AppletType_None;
-// The status writer, the heartbeat thread, the log and the install reader all
-// touch the SD from different threads; too few fs sessions serialise them and
-// can stall the network loop behind a status write.
-u32 __nx_fs_num_sessions = 8;
+// Known-good value from the build that ran on the console. Raising it to 8
+// (2026-11-29) made the sysmodule hang before main() and froze the console.
+// Do not change this without an init-only test.
+u32 __nx_fs_num_sessions = 1;
 u32 __nx_time_service_type = TimeServiceType_System;
 
 extern char* fake_heap_start;
@@ -634,19 +634,6 @@ void processQueueSafely() {
     }
 }
 
-// The heartbeat must keep ticking while the main thread sits inside an RD API
-// call, a stalled read or an NCM commit. If it stops, the app decides the
-// daemon is gone, takes the queue back and can start the same task again.
-Thread g_heartbeatThread;
-alignas(0x1000) u8 g_heartbeatStack[0x4000];
-
-void heartbeatMain(void*) {
-    for (;;) {
-        pipensx::bg::writeHeartbeat();
-        svcSleepThread(2000000000ULL);
-    }
-}
-
 bool processJob(const pipensx::bg::Job& jobOriginal) {
     using namespace pipensx::bg;
     Job job = jobOriginal;
@@ -763,11 +750,9 @@ extern "C" void __libnx_initheap(void) {
 extern "C" void __appInit(void) {
     static const SocketInitConfig socketConfig = {
         .tcp_tx_buf_size = 0x4000,
-        // Match the app's proven profile: a 32 KiB initial receive window
-        // caps a single HTTPS stream at ~RTT-bound dial-up speeds on Wi-Fi
-        // (measured ~128 KiB/s at ~200 ms RTT). 256 KiB opens the window
-        // immediately; the bsd service can still grow it to 1 MiB.
-        .tcp_rx_buf_size = 0x40000,
+        // Kept at the known-good value. The 256 KiB experiment is the next
+        // single-variable test, not part of this recovery build.
+        .tcp_rx_buf_size = 0x8000,
         .tcp_tx_buf_max_size = 0x20000,
         .tcp_rx_buf_max_size = 0x100000,
         .udp_tx_buf_size = 0x2400,
@@ -859,15 +844,27 @@ int main(int, char**) {
     pipensx::bg::Status idle;
     pipensx::bg::writeStatus(idle);
 
-    if (R_SUCCEEDED(threadCreate(&g_heartbeatThread, heartbeatMain, nullptr,
-                                 g_heartbeatStack, sizeof(g_heartbeatStack),
-                                 0x2C, -2)))
-        threadStart(&g_heartbeatThread);
-    else
-        log_msg("[bg] heartbeat thread failed to start\n");
+    // Recovery build: safe.txt keeps the daemon alive but never touches the
+    // queue, NCM or the archive path. Remove it at runtime to ramp up.
+    if (fileExists(pipensx::bg::SafeModePath)) {
+        pipensx::bg::Status safe;
+        safe.state = "safe";
+        safe.file = "queue disabled by safe.txt";
+        pipensx::bg::writeStatus(safe);
+        log_msg("[bg] SAFE MODE: queue disabled by %s\n",
+                pipensx::bg::SafeModePath);
+        log_flush();
+        while (fileExists(pipensx::bg::SafeModePath)) {
+            pipensx::bg::writeHeartbeat();
+            svcSleepThread(1000000000ULL);
+        }
+        log_msg("[bg] safe mode cleared; starting queue\n");
+        log_flush();
+    }
 
     uint64_t lastQueuePoll = 0;
     for (;;) {
+        pipensx::bg::writeHeartbeat();
         if (fileExists(pipensx::bg::HandoffPath))
             handleJobSafely(pipensx::bg::HandoffPath);
         else if (fileExists(pipensx::bg::JobPath))

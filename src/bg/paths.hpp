@@ -12,6 +12,7 @@ inline constexpr const char* HandoffFailedPath = "sdmc:/switch/pipensx-bg/handof
 inline constexpr const char* PipeQueuePath = "sdmc:/switch/pipensx/queue.bencode";
 inline constexpr const char* BgDonePath = "sdmc:/switch/pipensx-bg/bg-done.txt";
 inline constexpr const char* BgHeartbeatPath = "sdmc:/switch/pipensx-bg/bg-heartbeat.txt";
+inline constexpr const char* SafeModePath = "sdmc:/switch/pipensx-bg/safe.txt";
 inline constexpr const char* StatusPath = "sdmc:/switch/pipensx-bg/status.txt";
 inline constexpr const char* LogPath = "sdmc:/switch/pipensx-bg/daemon.log";
 inline constexpr const char* DownloadsDir = "sdmc:/switch/pipensx-bg/downloads";
