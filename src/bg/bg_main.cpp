@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 #include "download.hpp"
@@ -29,9 +30,10 @@ extern "C" {
 }
 
 u32 __nx_applet_type = AppletType_None;
-// The status writer, the heartbeat thread and the log all touch the SD from
-// different threads; one fs session serialises (and can deadlock) them.
-u32 __nx_fs_num_sessions = 4;
+// The status writer, the heartbeat thread, the log and the install reader all
+// touch the SD from different threads; too few fs sessions serialise them and
+// can stall the network loop behind a status write.
+u32 __nx_fs_num_sessions = 8;
 u32 __nx_time_service_type = TimeServiceType_System;
 
 extern char* fake_heap_start;
