@@ -23,6 +23,7 @@ struct Status {
 
 Status g_status;
 uint64_t g_lastReadMs = 0;
+uint64_t g_lastOkMs = 0;
 
 uint64_t nowMs() {
     using namespace std::chrono;
@@ -49,6 +50,11 @@ void readStatus() {
     Status status;
     std::FILE* file = std::fopen(StatusPath, "r");
     if (!file) {
+        // writeStatus() removes/renames the file; a 500 ms read can land in
+        // that gap. Keep the last good state briefly instead of flashing
+        // "offline" every second.
+        if (g_lastOkMs != 0 && nowMs() - g_lastOkMs < 5000)
+            return;
         g_status = status;
         g_status.state = "offline";
         return;
@@ -78,6 +84,7 @@ void readStatus() {
     std::fclose(file);
     if (status.state.empty())
         status.state = "idle";
+    g_lastOkMs = nowMs();
     g_status = status;
 }
 
