@@ -143,21 +143,42 @@ bool RemoteArchive::readBytes(uint64_t offset, size_t count, std::vector<uint8_t
     if (offset > bytes_ || count > bytes_ - offset)
         return fail(error, "Grouped archive has an invalid byte range.");
     out.clear();
-    out.reserve(count);
     if (!count) return !stopped();
-    bool overflow = false;
-    const bool ok = fetcher_(url_, offset, offset + count,
-        [&](const uint8_t* p, size_t n) {
-            if (n > count - out.size()) { overflow = true; return false; }
-            out.insert(out.end(), p, p + n);
-            return !stopped();
-        }, stopped, error);
-    if (stopped()) return false;
-    if (error == kDebridRangeNotSupported)
-        return fail(error, "Grouped archive server ignored HTTP Range; no new torrent was created.");
-    if (overflow || (ok && out.size() != count))
-        return fail(error, "Grouped archive returned an incomplete or oversized byte range.");
-    return ok;
+
+    constexpr uint64_t kWindowBytes = 64u << 10;
+    const bool cached =
+        windowBytes_ != 0 && offset >= windowOffset_ &&
+        offset - windowOffset_ <= windowBytes_ &&
+        count <= windowBytes_ - (offset - windowOffset_);
+    if (!cached) {
+        const uint64_t remaining = bytes_ - offset;
+        const uint64_t want64 = std::min<uint64_t>(
+            std::max<uint64_t>(count, kWindowBytes), remaining);
+        const size_t want = static_cast<size_t>(want64);
+        window_.clear();
+        window_.reserve(want);
+        bool overflow = false;
+        const bool ok = fetcher_(url_, offset, offset + want,
+            [&](const uint8_t* p, size_t n) {
+                if (n > want - window_.size()) { overflow = true; return false; }
+                window_.insert(window_.end(), p, p + n);
+                return !stopped();
+            }, stopped, error);
+        if (stopped()) return false;
+        if (error == kDebridRangeNotSupported)
+            return fail(error, "Grouped archive server ignored HTTP Range; no new torrent was created.");
+        if (overflow || (ok && window_.size() != want))
+            return fail(error, "Grouped archive returned an incomplete or oversized byte range.");
+        if (!ok) return false;
+        windowOffset_ = offset;
+        windowBytes_ = window_.size();
+    }
+
+    const size_t begin = static_cast<size_t>(offset - windowOffset_);
+    if (begin > windowBytes_ || count > windowBytes_ - begin)
+        return fail(error, "Grouped archive window is inconsistent.");
+    out.assign(window_.begin() + begin, window_.begin() + begin + count);
+    return true;
 }
 
 bool RemoteArchive::open(const std::function<bool()>& stopped, std::string& error) {
