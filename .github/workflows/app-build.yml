@@ -1,0 +1,38 @@
+name: app-build-rarfix
+on:
+  push:
+    branches: [fix-rar-scan]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: app-build-rarfix
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: devkitpro/devkita64:latest
+    env:
+      DEVKITPRO: /opt/devkitpro
+      CMAKE_BUILD_PARALLEL_LEVEL: "1"
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates zstd ccache
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Switch portlibs
+        run: scripts/install_switch_portlibs.sh
+      - name: Build pipensx.nro
+        run: make switch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pipensx-1.8.0-rarfix
+          path: build-switch/pipensx.nro
+          if-no-files-found: error
+          retention-days: 14
