@@ -34,6 +34,13 @@ private:
     RangeFetcher fetcher_;
     std::vector<Entry> entries_;
     bool rar4_ = false;
+    // RAR4 has no central directory: the next member header lives after the
+    // previous member's packed data. Reading 64 KiB around each header lets
+    // the 7-byte block read, the full header read and any immediately
+    // following headers share one HTTPS round-trip instead of two or three.
+    mutable std::vector<uint8_t> window_;
+    mutable uint64_t windowOffset_ = 0;
+    mutable size_t windowBytes_ = 0;
 };
 
 } // namespace pipensx
