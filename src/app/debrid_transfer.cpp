@@ -572,8 +572,11 @@ bool sleepSlices(const std::function<bool()>& shouldStop, int totalMs) {
 
 bool sequentialHttp(const DebridProvider& provider) {
     const char* name = provider.name();
-    return std::strcmp(name, "realdebrid") == 0 ||
-           std::strcmp(name, "torrserver") == 0 ||
+    // Real-Debrid serves HTTP Range requests (206) on its CDN; forcing it
+    // through the 128 KiB single stream capped every RD download at ~100
+    // KiB/s (an 18 GB BO2 port showed a 5-day ETA). Keep the sequential
+    // reader only for the LAN/UltraNX sources that need it.
+    return std::strcmp(name, "torrserver") == 0 ||
            std::strcmp(name, "notUltraNX") == 0;
 }
 
